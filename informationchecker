@@ -1,0 +1,2060 @@
+<?php
+/**
+ * Plugin Name: Internet Veracity Application
+ * Plugin URI:  https://creativetechnologyandinnovation.com
+ * Description: AI-assisted claim verification agent. Accepts user-submitted text (pasted text, .txt, or transcript), extracts factual claims, checks them against a curated registry of valid internet sources, scores source validity and evidence stance, and produces a color-coded veracity scorecard and report. Single-file plugin, no external dependencies required.
+ * Version:     1.0.0
+ * Author:      S. Andersen | CTI
+ * License:     GPLv2 or later
+ * Text Domain: internet-veracity-application
+ *
+ * ------------------------------------------------------------------------
+ * ARCHITECTURE NOTE
+ * This plugin implements the user-input and source-validity backbone of the
+ * Internet Veracity Application functional specification:
+ *   - Section 5  : Input requirements        -> [iva_submission_form] shortcode
+ *   - Section 6/7: Claim extraction/normalization -> iva_extract_claims()
+ *   - Section 8  : Internet verification process  -> iva_search_web_for_claim()
+ *   - Section 9/10/11: Source classification & validity scoring -> Source Registry
+ *   - Section 12 : Evidence stance classification -> iva_classify_stance()
+ *   - Section 13/14: Scorecard fields & veracity formula -> iva_compute_veracity()
+ *   - Section 20/21: Dashboard & color coding
+ *   - Section 24 : Source Quality Rules -> default Source Registry seed data
+ *   - Section 25 : Claim risk levels
+ *   - Section 26 : Human review workflow
+ *   - FR-14/FR-15: Export & audit trail
+ *
+ * Audio and video transcription and native PDF text-layer extraction are
+ * outside what a single WordPress PHP file can do reliably without external
+ * binaries. This plugin accepts those file types, stores them, and extracts
+ * text where a text layer is trivially recoverable; otherwise it asks the
+ * user to paste a transcript. This is documented to the user in the UI
+ * (see Section 29, Limitations).
+ * ------------------------------------------------------------------------
+ */
+
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+
+define( 'IVA_VERSION', '1.0.0' );
+define( 'IVA_SLUG', 'internet-veracity-application' );
+define( 'IVA_PLUGIN_FILE', __FILE__ );
+
+/* =========================================================================
+ * ACTIVATION / DEACTIVATION / TABLES
+ * ========================================================================= */
+
+register_activation_hook( __FILE__, 'iva_activate' );
+function iva_activate() {
+	global $wpdb;
+	$charset_collate = $wpdb->get_charset_collate();
+	require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+	$t_sub    = $wpdb->prefix . 'iva_submissions';
+	$t_claim  = $wpdb->prefix . 'iva_claims';
+	$t_source = $wpdb->prefix . 'iva_sources_used';
+	$t_reg    = $wpdb->prefix . 'iva_source_registry';
+	$t_audit  = $wpdb->prefix . 'iva_audit_log';
+
+	$sql = "CREATE TABLE $t_sub (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+		title VARCHAR(255) NOT NULL DEFAULT '',
+		source_type VARCHAR(30) NOT NULL DEFAULT 'text',
+		original_filename VARCHAR(255) NOT NULL DEFAULT '',
+		raw_text LONGTEXT NULL,
+		status VARCHAR(20) NOT NULL DEFAULT 'pending',
+		submitted_by BIGINT UNSIGNED NOT NULL DEFAULT 0,
+		submitted_name VARCHAR(190) NOT NULL DEFAULT '',
+		submitted_email VARCHAR(190) NOT NULL DEFAULT '',
+		submitted_at DATETIME NOT NULL,
+		processed_at DATETIME NULL,
+		claims_detected INT NOT NULL DEFAULT 0,
+		claims_checkable INT NOT NULL DEFAULT 0,
+		claims_verified INT NOT NULL DEFAULT 0,
+		claims_mostly_supported INT NOT NULL DEFAULT 0,
+		claims_mixed INT NOT NULL DEFAULT 0,
+		claims_weak INT NOT NULL DEFAULT 0,
+		claims_rejected INT NOT NULL DEFAULT 0,
+		claims_not_checkable INT NOT NULL DEFAULT 0,
+		sources_checked_total INT NOT NULL DEFAULT 0,
+		avg_source_validity FLOAT NOT NULL DEFAULT 0,
+		overall_score FLOAT NOT NULL DEFAULT 0,
+		overall_rating VARCHAR(60) NOT NULL DEFAULT '',
+		overall_color VARCHAR(20) NOT NULL DEFAULT '',
+		error_message TEXT NULL,
+		PRIMARY KEY  (id),
+		KEY status (status)
+	) $charset_collate;";
+
+	$sql .= "CREATE TABLE $t_claim (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+		submission_id BIGINT UNSIGNED NOT NULL,
+		claim_code VARCHAR(20) NOT NULL DEFAULT '',
+		original_claim TEXT NULL,
+		normalized_claim TEXT NULL,
+		claim_type VARCHAR(60) NOT NULL DEFAULT '',
+		checkable TINYINT(1) NOT NULL DEFAULT 1,
+		exclude_reason VARCHAR(60) NOT NULL DEFAULT '',
+		risk_level VARCHAR(20) NOT NULL DEFAULT 'Low',
+		sources_checked INT NOT NULL DEFAULT 0,
+		valid_sources INT NOT NULL DEFAULT 0,
+		supporting_sources INT NOT NULL DEFAULT 0,
+		rejecting_sources INT NOT NULL DEFAULT 0,
+		inconclusive_sources INT NOT NULL DEFAULT 0,
+		avg_source_validity FLOAT NOT NULL DEFAULT 0,
+		weighted_support FLOAT NOT NULL DEFAULT 0,
+		weighted_rejection FLOAT NOT NULL DEFAULT 0,
+		final_score FLOAT NOT NULL DEFAULT 0,
+		rating VARCHAR(60) NOT NULL DEFAULT '',
+		confidence VARCHAR(20) NOT NULL DEFAULT '',
+		color VARCHAR(20) NOT NULL DEFAULT '',
+		explanation TEXT NULL,
+		human_reviewed TINYINT(1) NOT NULL DEFAULT 0,
+		human_override_score FLOAT NULL,
+		human_notes TEXT NULL,
+		out_of_scope TINYINT(1) NOT NULL DEFAULT 0,
+		escalated TINYINT(1) NOT NULL DEFAULT 0,
+		created_at DATETIME NOT NULL,
+		updated_at DATETIME NULL,
+		PRIMARY KEY  (id),
+		KEY submission_id (submission_id)
+	) $charset_collate;";
+
+	$sql .= "CREATE TABLE $t_source (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+		claim_id BIGINT UNSIGNED NOT NULL,
+		url TEXT NULL,
+		domain VARCHAR(255) NOT NULL DEFAULT '',
+		title TEXT NULL,
+		snippet TEXT NULL,
+		published_date VARCHAR(60) NOT NULL DEFAULT '',
+		tier_name VARCHAR(80) NOT NULL DEFAULT '',
+		validity_score FLOAT NOT NULL DEFAULT 0,
+		validity_level VARCHAR(20) NOT NULL DEFAULT '',
+		stance VARCHAR(30) NOT NULL DEFAULT '',
+		human_reclassified TINYINT(1) NOT NULL DEFAULT 0,
+		removed TINYINT(1) NOT NULL DEFAULT 0,
+		added_by_human TINYINT(1) NOT NULL DEFAULT 0,
+		notes TEXT NULL,
+		created_at DATETIME NOT NULL,
+		PRIMARY KEY  (id),
+		KEY claim_id (claim_id)
+	) $charset_collate;";
+
+	$sql .= "CREATE TABLE $t_reg (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+		tier_rank INT NOT NULL DEFAULT 99,
+		tier_name VARCHAR(80) NOT NULL DEFAULT '',
+		category VARCHAR(30) NOT NULL DEFAULT 'secondary',
+		base_weight INT NOT NULL DEFAULT 50,
+		domains TEXT NULL,
+		description TEXT NULL,
+		active TINYINT(1) NOT NULL DEFAULT 1,
+		is_default TINYINT(1) NOT NULL DEFAULT 0,
+		PRIMARY KEY  (id)
+	) $charset_collate;";
+
+	$sql .= "CREATE TABLE $t_audit (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+		submission_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+		claim_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+		actor VARCHAR(190) NOT NULL DEFAULT '',
+		action VARCHAR(120) NOT NULL DEFAULT '',
+		details LONGTEXT NULL,
+		created_at DATETIME NOT NULL,
+		PRIMARY KEY  (id),
+		KEY submission_id (submission_id),
+		KEY claim_id (claim_id)
+	) $charset_collate;";
+
+	dbDelta( $sql );
+
+	iva_seed_default_sources();
+
+	if ( false === get_option( 'iva_settings' ) ) {
+		update_option( 'iva_settings', iva_default_settings() );
+	}
+
+	if ( false === get_option( 'iva_uploads_dir_ready' ) ) {
+		$upload_dir = wp_upload_dir();
+		$dir        = trailingslashit( $upload_dir['basedir'] ) . 'iva-private';
+		if ( ! file_exists( $dir ) ) {
+			wp_mkdir_p( $dir );
+		}
+		file_put_contents( trailingslashit( $dir ) . 'index.php', "<?php\n// Silence is golden.\n" );
+		file_put_contents( trailingslashit( $dir ) . '.htaccess', "Deny from all\n" );
+		update_option( 'iva_uploads_dir_ready', 1 );
+	}
+}
+
+register_deactivation_hook( __FILE__, function () {
+	// Intentionally non-destructive. Data (submissions, claims, source registry)
+	// is preserved on deactivation. Use the "Danger Zone" tool in Settings to
+	// permanently remove all plugin tables if that is ever desired.
+} );
+
+function iva_default_settings() {
+	return array(
+		'anthropic_api_key'   => '',
+		'anthropic_model'     => 'claude-sonnet-4-5',
+		'search_provider'     => 'none', // none | google_cse | bing
+		'google_cse_key'      => '',
+		'google_cse_cx'       => '',
+		'bing_api_key'        => '',
+		'max_sources_simple'  => 5,
+		'max_sources_complex' => 10,
+		'require_login'       => 0,
+		'notify_email'        => get_option( 'admin_email' ),
+	);
+}
+
+function iva_settings( $key = null ) {
+	$settings = get_option( 'iva_settings', array() );
+	$settings = wp_parse_args( $settings, iva_default_settings() );
+	if ( null === $key ) {
+		return $settings;
+	}
+	return isset( $settings[ $key ] ) ? $settings[ $key ] : null;
+}
+
+/* =========================================================================
+ * DEFAULT SOURCE REGISTRY  (Spec Section 24: Source Quality Rules,
+ * Section 9: Source Classification, Section 10/11: Source Validity Matrix)
+ *
+ * This is the curated, editable list of "valid sources of information on
+ * the internet" the agent checks claims against. Each tier carries a base
+ * weight (0-100) used in scoring; the Settings screen lets an administrator
+ * add, edit, deactivate, or re-weight tiers and domains without touching code.
+ * ========================================================================= */
+function iva_default_source_tiers() {
+	return array(
+		array(
+			'tier_rank'   => 1,
+			'tier_name'   => 'Government Records & Official Data',
+			'category'    => 'primary',
+			'base_weight' => 98,
+			'domains'     => "*.gov, *.mil, data.gov, census.gov, bls.gov, bea.gov, treasury.gov, whitehouse.gov, congress.gov, federalregister.gov, courtlistener.com/gov, europa.eu, oecd.org, un.org, who.int, cdc.gov, nih.gov, noaa.gov, usa.gov, gao.gov, cbo.gov",
+			'description' => 'Primary government-produced data, statistics, and official records.',
+		),
+		array(
+			'tier_rank'   => 2,
+			'tier_name'   => 'Court Filings & Legal Documents',
+			'category'    => 'primary',
+			'base_weight' => 96,
+			'domains'     => 'courtlistener.com, supremecourt.gov, uscourts.gov, pacer.gov, justice.gov, oyez.org',
+			'description' => 'Primary legal filings, dockets, opinions, and judgments.',
+		),
+		array(
+			'tier_rank'   => 3,
+			'tier_name'   => 'Regulatory Filings',
+			'category'    => 'primary',
+			'base_weight' => 93,
+			'domains'     => 'sec.gov, sec.gov/edgar, ftc.gov, fcc.gov, epa.gov, fda.gov, occ.gov, federalreserve.gov, cftc.gov, ferc.gov',
+			'description' => 'Regulatory agency filings, orders, dockets, and disclosures.',
+		),
+		array(
+			'tier_rank'   => 4,
+			'tier_name'   => 'Peer-Reviewed Research',
+			'category'    => 'primary',
+			'base_weight' => 90,
+			'domains'     => 'pubmed.ncbi.nlm.nih.gov, nature.com, science.org, sciencedirect.com, thelancet.com, nejm.org, jstor.org, springer.com, wiley.com, ieee.org, acm.org, pnas.org',
+			'description' => 'Peer-reviewed academic journals and indexed research databases.',
+		),
+		array(
+			'tier_rank'   => 5,
+			'tier_name'   => 'Standards Bodies',
+			'category'    => 'primary',
+			'base_weight' => 88,
+			'domains'     => 'iso.org, ietf.org, w3.org, nist.gov, ansi.org, ieee.org, itu.int',
+			'description' => 'Technical and industry standards organizations.',
+		),
+		array(
+			'tier_rank'   => 6,
+			'tier_name'   => 'Company Filings & Official Announcements',
+			'category'    => 'primary',
+			'base_weight' => 85,
+			'domains'     => 'sec.gov/edgar, investor.*, ir.*, news.*, prnewswire.com, businesswire.com',
+			'description' => 'Company-issued filings, investor relations pages, and official press releases.',
+		),
+		array(
+			'tier_rank'   => 7,
+			'tier_name'   => 'Reputable News Organizations',
+			'category'    => 'secondary',
+			'base_weight' => 78,
+			'domains'     => 'reuters.com, apnews.com, bbc.com, npr.org, wsj.com, nytimes.com, washingtonpost.com, bloomberg.com, ft.com, economist.com, afp.com, pbs.org',
+			'description' => 'Established wire services and news organizations with editorial standards.',
+		),
+		array(
+			'tier_rank'   => 8,
+			'tier_name'   => 'Academic Institutions',
+			'category'    => 'secondary',
+			'base_weight' => 80,
+			'domains'     => '*.edu, ac.uk, harvard.edu, mit.edu, stanford.edu, berkeley.edu',
+			'description' => 'University-published research, statements, and institutional data.',
+		),
+		array(
+			'tier_rank'   => 9,
+			'tier_name'   => 'Industry Analyst Reports',
+			'category'    => 'secondary',
+			'base_weight' => 65,
+			'domains'     => 'gartner.com, forrester.com, idc.com, mckinsey.com, statista.com, pewresearch.org, bcg.com',
+			'description' => 'Industry research firms and analyst houses.',
+		),
+		array(
+			'tier_rank'   => 10,
+			'tier_name'   => 'Independent Fact-Checking Organizations',
+			'category'    => 'secondary',
+			'base_weight' => 75,
+			'domains'     => 'factcheck.org, politifact.com, snopes.com, apnews.com/hub/ap-fact-check, fullfact.org, reuters.com/fact-check',
+			'description' => 'Dedicated fact-checking desks used for the "[claim] fact check" search pattern (Section 8).',
+		),
+		array(
+			'tier_rank'   => 11,
+			'tier_name'   => 'Expert Commentary With Citations',
+			'category'    => 'secondary',
+			'base_weight' => 55,
+			'domains'     => 'substack.com, medium.com/@verified-expert, personal academic pages',
+			'description' => 'Named subject-matter experts who cite primary sources.',
+		),
+		array(
+			'tier_rank'   => 12,
+			'tier_name'   => 'General Web Summaries',
+			'category'    => 'tertiary',
+			'base_weight' => 42,
+			'domains'     => 'wikipedia.org, britannica.com, investopedia.com, explainer sites',
+			'description' => 'Encyclopedia-style, aggregator, or general explainer content. Useful for context, not decisive evidence.',
+		),
+		array(
+			'tier_rank'   => 13,
+			'tier_name'   => 'Opinion Content',
+			'category'    => 'opinion',
+			'base_weight' => 25,
+			'domains'     => 'editorial/opinion sections, personal blogs, advocacy sites',
+			'description' => 'Editorial, commentary, personal blog, or advocacy content.',
+		),
+		array(
+			'tier_rank'   => 14,
+			'tier_name'   => 'Social Media / Anonymous Claims',
+			'category'    => 'low-reliability',
+			'base_weight' => 10,
+			'domains'     => 'x.com, twitter.com, facebook.com, reddit.com, tiktok.com, anonymous forums',
+			'description' => 'Unsourced, anonymous, or unverifiable social content. Downgraded per Section 24.',
+		),
+	);
+}
+
+function iva_seed_default_sources() {
+	global $wpdb;
+	$t_reg = $wpdb->prefix . 'iva_source_registry';
+	$count = $wpdb->get_var( "SELECT COUNT(*) FROM $t_reg" );
+	if ( $count > 0 ) {
+		return;
+	}
+	foreach ( iva_default_source_tiers() as $tier ) {
+		$wpdb->insert(
+			$t_reg,
+			array(
+				'tier_rank'   => $tier['tier_rank'],
+				'tier_name'   => $tier['tier_name'],
+				'category'    => $tier['category'],
+				'base_weight' => $tier['base_weight'],
+				'domains'     => $tier['domains'],
+				'description' => $tier['description'],
+				'active'      => 1,
+				'is_default'  => 1,
+			)
+		);
+	}
+}
+
+/* Downgrade penalty flags, Section 24 ("The application shall downgrade
+ * sources that are..."). Applied on top of tier base_weight. */
+function iva_downgrade_flags() {
+	return array(
+		'unsourced'          => -20,
+		'anonymous'          => -20,
+		'heavily_biased'     => -15,
+		'outdated'           => -15,
+		'duplicative'        => -10,
+		'ai_generated_no_attr' => -25,
+		'misleading_title'   => -15,
+		'not_directly_relevant' => -20,
+		'secondary_only'     => -10,
+	);
+}
+
+/* =========================================================================
+ * ADMIN MENU
+ * ========================================================================= */
+add_action( 'admin_menu', 'iva_admin_menu' );
+function iva_admin_menu() {
+	$cap = 'manage_options';
+	add_menu_page( 'Veracity Agent', 'Veracity Agent', $cap, 'iva-dashboard', 'iva_render_dashboard', 'dashicons-shield-alt', 58 );
+	add_submenu_page( 'iva-dashboard', 'Dashboard', 'Dashboard', $cap, 'iva-dashboard', 'iva_render_dashboard' );
+	add_submenu_page( 'iva-dashboard', 'Submissions', 'Submissions', $cap, 'iva-submissions', 'iva_render_submissions' );
+	add_submenu_page( 'iva-dashboard', 'Scorecard', 'Scorecard Viewer', $cap, 'iva-scorecard', 'iva_render_scorecard' );
+	add_submenu_page( 'iva-dashboard', 'Source Registry', 'Source Registry', $cap, 'iva-sources', 'iva_render_sources' );
+	add_submenu_page( 'iva-dashboard', 'Settings', 'Settings', $cap, 'iva-settings', 'iva_render_settings' );
+}
+
+function iva_admin_css() {
+	?>
+	<style>
+	.iva-wrap{max-width:1180px}
+	.iva-card{background:#fff;border:1px solid #dcdcde;border-radius:6px;padding:20px;margin:16px 0;box-shadow:0 1px 1px rgba(0,0,0,.04)}
+	.iva-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+	.iva-stat{background:#f6f7f7;border-radius:6px;padding:14px;text-align:center}
+	.iva-stat .n{font-size:26px;font-weight:700;display:block}
+	.iva-stat .l{font-size:12px;color:#646970;text-transform:uppercase;letter-spacing:.03em}
+	.iva-badge{display:inline-block;padding:3px 10px;border-radius:999px;color:#fff;font-size:12px;font-weight:600}
+	table.iva-table{width:100%;border-collapse:collapse}
+	table.iva-table th, table.iva-table td{padding:8px 10px;border-bottom:1px solid #e2e4e7;text-align:left;vertical-align:top;font-size:13px}
+	table.iva-table th{background:#f6f7f7}
+	.iva-muted{color:#646970;font-size:12px}
+	.iva-tier-row.inactive{opacity:.5}
+	.iva-pill{display:inline-block;padding:2px 8px;border-radius:4px;background:#eee;font-size:11px;margin-right:4px}
+	.iva-danger{border:1px solid #cc1818;background:#fff5f5;padding:14px;border-radius:6px}
+	</style>
+	<?php
+}
+
+/* Color mapping - Section 21 Color Coding Standard / Table 12 */
+function iva_color_for_rating( $rating ) {
+	$map = array(
+		'Verified'                => '#006400',
+		'Highly Reliable'         => '#006400',
+		'Mostly Supported'        => '#228B22',
+		'Generally Reliable'      => '#228B22',
+		'Moderately Supported'    => '#FFD700',
+		'Partially Reliable'      => '#FFD700',
+		'Mixed / Unclear'         => '#FFA500',
+		'Mixed Reliability'       => '#FFA500',
+		'Weak / Likely False'     => '#8B0000',
+		'Low Reliability'         => '#8B0000',
+		'Rejected / Unsupported'  => '#8B0000',
+		'Not Reliable'            => '#8B0000',
+	);
+	return isset( $map[ $rating ] ) ? $map[ $rating ] : '#8B0000';
+}
+
+/* Table 8: Overall Veracity Rating Matrix (also used per-claim, Section 15/16/19) */
+function iva_rating_from_score( $score ) {
+	if ( $score >= 90 ) { return array( 'Verified', '#006400', 'High' ); }
+	if ( $score >= 75 ) { return array( 'Mostly Supported', '#228B22', 'High' ); }
+	if ( $score >= 60 ) { return array( 'Moderately Supported', '#FFD700', 'Medium' ); }
+	if ( $score >= 40 ) { return array( 'Mixed / Unclear', '#FFA500', 'Medium' ); }
+	if ( $score >= 20 ) { return array( 'Weak / Likely False', '#8B0000', 'Low' ); }
+	return array( 'Rejected / Unsupported', '#8B0000', 'Low' );
+}
+
+/* Table 11: Overall Application (document-level) rating */
+function iva_overall_rating_from_score( $score ) {
+	if ( $score >= 90 ) { return array( 'Highly Reliable', '#006400' ); }
+	if ( $score >= 75 ) { return array( 'Generally Reliable', '#228B22' ); }
+	if ( $score >= 60 ) { return array( 'Partially Reliable', '#FFD700' ); }
+	if ( $score >= 40 ) { return array( 'Mixed Reliability', '#FFA500' ); }
+	if ( $score >= 20 ) { return array( 'Low Reliability', '#8B0000' ); }
+	return array( 'Not Reliable', '#8B0000' );
+}
+
+/* Table 4: Source Validity Matrix */
+function iva_validity_level( $score ) {
+	if ( $score >= 90 ) { return array( 'Very High', '#006400' ); }
+	if ( $score >= 75 ) { return array( 'High', '#228B22' ); }
+	if ( $score >= 60 ) { return array( 'Medium', '#FFD700' ); }
+	if ( $score >= 40 ) { return array( 'Low', '#FFA500' ); }
+	if ( $score >= 20 ) { return array( 'Very Low', '#8B0000' ); }
+	return array( 'Invalid', '#8B0000' );
+}
+
+/* =========================================================================
+ * ADMIN: DASHBOARD
+ * ========================================================================= */
+function iva_render_dashboard() {
+	if ( ! current_user_can( 'manage_options' ) ) { return; }
+	global $wpdb;
+	$t_sub = $wpdb->prefix . 'iva_submissions';
+
+	$totals = $wpdb->get_row( "SELECT COUNT(*) AS n,
+		SUM(claims_detected) AS claims_detected,
+		SUM(claims_checkable) AS claims_checkable,
+		SUM(claims_verified) AS claims_verified,
+		SUM(claims_rejected) AS claims_rejected,
+		SUM(sources_checked_total) AS sources_checked,
+		AVG(overall_score) AS avg_score
+		FROM $t_sub" );
+
+	$recent = $wpdb->get_results( "SELECT * FROM $t_sub ORDER BY id DESC LIMIT 8" );
+
+	iva_admin_css();
+	?>
+	<div class="wrap iva-wrap">
+		<h1>Internet Veracity Application</h1>
+		<p class="iva-muted">Claim verification and evidence-scoring agent. Accepts user-submitted content, checks factual claims against a curated registry of valid internet sources, and returns a transparent, color-coded scorecard. This agent evaluates <strong>evidence support</strong>, not absolute truth (see Section 29, Limitations).</p>
+
+		<div class="iva-card">
+			<h2>Overview</h2>
+			<div class="iva-grid">
+				<div class="iva-stat"><span class="n"><?php echo (int) $totals->n; ?></span><span class="l">Submissions</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $totals->claims_detected; ?></span><span class="l">Claims Detected</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $totals->claims_checkable; ?></span><span class="l">Checkable</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $totals->claims_verified; ?></span><span class="l">Verified</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $totals->claims_rejected; ?></span><span class="l">Rejected</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $totals->sources_checked; ?></span><span class="l">Sources Checked</span></div>
+				<div class="iva-stat"><span class="n" style="color:<?php echo esc_attr( iva_overall_rating_from_score( (float) $totals->avg_score )[1] ); ?>"><?php echo $totals->avg_score ? round( $totals->avg_score ) : '—'; ?></span><span class="l">Avg Veracity Score</span></div>
+			</div>
+		</div>
+
+		<div class="iva-card">
+			<h2>Recent Submissions</h2>
+			<table class="iva-table">
+				<tr><th>ID</th><th>Title</th><th>Type</th><th>Status</th><th>Score</th><th>Rating</th><th>Submitted</th><th></th></tr>
+				<?php if ( $recent ) : foreach ( $recent as $s ) : ?>
+				<tr>
+					<td>#<?php echo (int) $s->id; ?></td>
+					<td><?php echo esc_html( $s->title ? $s->title : '(untitled submission)' ); ?></td>
+					<td><?php echo esc_html( $s->source_type ); ?></td>
+					<td><?php echo esc_html( $s->status ); ?></td>
+					<td><?php echo $s->status === 'complete' ? round( $s->overall_score ) : '—'; ?></td>
+					<td><?php if ( $s->overall_rating ) : ?><span class="iva-badge" style="background:<?php echo esc_attr( $s->overall_color ); ?>"><?php echo esc_html( $s->overall_rating ); ?></span><?php endif; ?></td>
+					<td class="iva-muted"><?php echo esc_html( $s->submitted_at ); ?></td>
+					<td><a href="<?php echo esc_url( admin_url( 'admin.php?page=iva-scorecard&submission_id=' . $s->id ) ); ?>">View</a></td>
+				</tr>
+				<?php endforeach; else : ?>
+				<tr><td colspan="8" class="iva-muted">No submissions yet. Add the shortcode <code>[iva_submission_form]</code> to any page or post to let users submit content for verification.</td></tr>
+				<?php endif; ?>
+			</table>
+		</div>
+
+		<div class="iva-card">
+			<h2>Getting Started</h2>
+			<ol>
+				<li>Add the shortcode <code>[iva_submission_form]</code> to a page so people can submit text for verification.</li>
+				<li>Add <code>[iva_results]</code> to a page to let a submitter view their own scorecard (reads a <code>?iva_id=</code> URL parameter).</li>
+				<li>Open <strong>Source Registry</strong> to review or customize the valid-source tiers the agent checks claims against.</li>
+				<li>Open <strong>Settings</strong> to optionally connect an Anthropic API key (for AI-assisted claim extraction and stance classification) and a search API (Google Programmable Search or Bing) so the agent can query the live internet. Without these, the plugin runs in heuristic mode.</li>
+			</ol>
+		</div>
+	</div>
+	<?php
+}
+
+/* =========================================================================
+ * ADMIN: SUBMISSIONS LIST
+ * ========================================================================= */
+function iva_render_submissions() {
+	if ( ! current_user_can( 'manage_options' ) ) { return; }
+	global $wpdb;
+	$t_sub = $wpdb->prefix . 'iva_submissions';
+
+	if ( isset( $_POST['iva_reprocess'] ) && check_admin_referer( 'iva_reprocess_action' ) ) {
+		$id = (int) $_POST['submission_id'];
+		iva_process_submission( $id );
+		echo '<div class="notice notice-success"><p>Submission #' . (int) $id . ' reprocessed.</p></div>';
+	}
+
+	if ( isset( $_GET['iva_delete'] ) && check_admin_referer( 'iva_delete_action' ) ) {
+		$id = (int) $_GET['iva_delete'];
+		iva_delete_submission( $id );
+		echo '<div class="notice notice-success"><p>Submission #' . (int) $id . ' deleted.</p></div>';
+	}
+
+	$rows = $wpdb->get_results( "SELECT * FROM $t_sub ORDER BY id DESC LIMIT 100" );
+	iva_admin_css();
+	?>
+	<div class="wrap iva-wrap">
+		<h1>Submissions</h1>
+		<div class="iva-card">
+			<table class="iva-table">
+				<tr><th>ID</th><th>Title</th><th>Type</th><th>Submitted By</th><th>Status</th><th>Score</th><th>Sources</th><th>Date</th><th>Actions</th></tr>
+				<?php foreach ( $rows as $s ) : ?>
+				<tr>
+					<td>#<?php echo (int) $s->id; ?></td>
+					<td><?php echo esc_html( $s->title ? $s->title : '(untitled)' ); ?></td>
+					<td><?php echo esc_html( $s->source_type ); ?></td>
+					<td><?php echo esc_html( $s->submitted_name ? $s->submitted_name : ( $s->submitted_by ? get_the_author_meta( 'display_name', $s->submitted_by ) : 'Guest' ) ); ?></td>
+					<td><?php echo esc_html( $s->status ); ?></td>
+					<td><?php echo $s->status === 'complete' ? round( $s->overall_score ) : '—'; ?></td>
+					<td><?php echo (int) $s->sources_checked_total; ?></td>
+					<td class="iva-muted"><?php echo esc_html( $s->submitted_at ); ?></td>
+					<td>
+						<a href="<?php echo esc_url( admin_url( 'admin.php?page=iva-scorecard&submission_id=' . $s->id ) ); ?>">View</a> |
+						<form method="post" style="display:inline">
+							<?php wp_nonce_field( 'iva_reprocess_action' ); ?>
+							<input type="hidden" name="submission_id" value="<?php echo (int) $s->id; ?>">
+							<button type="submit" name="iva_reprocess" class="button-link">Reprocess</button>
+						</form> |
+						<a href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin.php?page=iva-submissions&iva_delete=' . $s->id ), 'iva_delete_action' ) ); ?>" onclick="return confirm('Delete this submission and all its claims/sources?');">Delete</a>
+					</td>
+				</tr>
+				<?php endforeach; ?>
+				<?php if ( ! $rows ) : ?>
+				<tr><td colspan="9" class="iva-muted">No submissions yet.</td></tr>
+				<?php endif; ?>
+			</table>
+		</div>
+	</div>
+	<?php
+}
+
+function iva_delete_submission( $id ) {
+	global $wpdb;
+	$t_sub    = $wpdb->prefix . 'iva_submissions';
+	$t_claim  = $wpdb->prefix . 'iva_claims';
+	$t_source = $wpdb->prefix . 'iva_sources_used';
+	$claim_ids = $wpdb->get_col( $wpdb->prepare( "SELECT id FROM $t_claim WHERE submission_id=%d", $id ) );
+	if ( $claim_ids ) {
+		$in = implode( ',', array_map( 'intval', $claim_ids ) );
+		$wpdb->query( "DELETE FROM $t_source WHERE claim_id IN ($in)" );
+	}
+	$wpdb->delete( $t_claim, array( 'submission_id' => $id ) );
+	$wpdb->delete( $t_sub, array( 'id' => $id ) );
+}
+
+/* =========================================================================
+ * ADMIN: SCORECARD VIEWER  (Section 13, 17, 18, 20, 27, 28)
+ * ========================================================================= */
+function iva_render_scorecard() {
+	if ( ! current_user_can( 'manage_options' ) ) { return; }
+	$submission_id = isset( $_GET['submission_id'] ) ? (int) $_GET['submission_id'] : 0;
+	iva_admin_css();
+	echo '<div class="wrap iva-wrap"><h1>Claim Scorecard</h1>';
+	if ( ! $submission_id ) {
+		echo '<p>Choose a submission from the <a href="' . esc_url( admin_url( 'admin.php?page=iva-submissions' ) ) . '">Submissions</a> list.</p></div>';
+		return;
+	}
+
+	if ( isset( $_POST['iva_human_action'] ) && check_admin_referer( 'iva_human_review' ) ) {
+		iva_apply_human_review( $_POST );
+		echo '<div class="notice notice-success"><p>Human review update saved and recorded in the audit trail.</p></div>';
+	}
+
+	echo iva_render_report_html( $submission_id, true );
+	echo '</div>';
+}
+
+/**
+ * Builds the full report HTML (Sections 18 & 28: Overall Report Output /
+ * Required Report Format). $admin=true adds the human-review controls
+ * (Section 26).
+ */
+function iva_render_report_html( $submission_id, $admin = false ) {
+	global $wpdb;
+	$t_sub    = $wpdb->prefix . 'iva_submissions';
+	$t_claim  = $wpdb->prefix . 'iva_claims';
+	$t_source = $wpdb->prefix . 'iva_sources_used';
+
+	$s = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $t_sub WHERE id=%d", $submission_id ) );
+	if ( ! $s ) {
+		return '<p>Submission not found.</p>';
+	}
+	$claims = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM $t_claim WHERE submission_id=%d ORDER BY id ASC", $submission_id ) );
+
+	ob_start();
+	?>
+	<div class="iva-card">
+		<h2>Executive Summary — <?php echo esc_html( $s->title ? $s->title : '(untitled submission)' ); ?></h2>
+		<p class="iva-muted">Status: <strong><?php echo esc_html( $s->status ); ?></strong>
+			<?php if ( $s->error_message ) : ?> — <span style="color:#8B0000"><?php echo esc_html( $s->error_message ); ?></span><?php endif; ?>
+		</p>
+		<?php if ( $s->status === 'complete' ) : ?>
+		<div class="iva-grid">
+			<div class="iva-stat"><span class="n"><?php echo (int) $s->claims_detected; ?></span><span class="l">Claims Detected</span></div>
+			<div class="iva-stat"><span class="n"><?php echo (int) $s->claims_checkable; ?></span><span class="l">Checkable</span></div>
+			<div class="iva-stat"><span class="n"><?php echo (int) $s->claims_verified; ?></span><span class="l">Verified</span></div>
+			<div class="iva-stat"><span class="n"><?php echo (int) $s->claims_mixed; ?></span><span class="l">Mixed / Unclear</span></div>
+			<div class="iva-stat"><span class="n"><?php echo (int) $s->claims_rejected; ?></span><span class="l">Rejected</span></div>
+			<div class="iva-stat"><span class="n"><?php echo (int) $s->claims_not_checkable; ?></span><span class="l">Not Checkable</span></div>
+			<div class="iva-stat"><span class="n"><?php echo (int) $s->sources_checked_total; ?></span><span class="l">Sources Checked</span></div>
+			<div class="iva-stat"><span class="n"><?php echo round( $s->avg_source_validity ); ?></span><span class="l">Avg Source Validity</span></div>
+			<div class="iva-stat"><span class="n" style="color:<?php echo esc_attr( $s->overall_color ); ?>"><?php echo round( $s->overall_score ); ?></span><span class="l">Overall Veracity Score</span></div>
+		</div>
+		<p style="margin-top:14px"><span class="iva-badge" style="background:<?php echo esc_attr( $s->overall_color ); ?>;font-size:14px"><?php echo esc_html( $s->overall_rating ); ?></span></p>
+		<?php else : ?>
+			<p>This submission has not finished processing.</p>
+		<?php endif; ?>
+	</div>
+
+	<?php foreach ( $claims as $c ) : ?>
+		<div class="iva-card">
+			<h3><?php echo esc_html( $c->claim_code ); ?>: “<?php echo esc_html( $c->original_claim ); ?>”</h3>
+			<?php if ( ! $c->checkable ) : ?>
+				<p class="iva-muted">Not scored — classified as <?php echo esc_html( $c->exclude_reason ? $c->exclude_reason : 'non-checkable statement' ); ?> (opinion, prediction, hypothetical, rhetorical, or otherwise unverifiable per Section 6).</p>
+				<?php continue; ?>
+			<?php endif; ?>
+			<p><strong>Normalized verification target:</strong> <?php echo esc_html( $c->normalized_claim ); ?></p>
+			<p class="iva-pill">Type: <?php echo esc_html( $c->claim_type ); ?></p>
+			<p class="iva-pill">Risk: <?php echo esc_html( $c->risk_level ); ?></p>
+			<p class="iva-pill">Confidence: <?php echo esc_html( $c->confidence ); ?></p>
+			<?php if ( $c->escalated ) : ?><p class="iva-pill" style="background:#ffe0e0">Escalated for expert review</p><?php endif; ?>
+			<?php if ( $c->out_of_scope ) : ?><p class="iva-pill" style="background:#eee">Marked out of scope by reviewer</p><?php endif; ?>
+
+			<div class="iva-grid">
+				<div class="iva-stat"><span class="n"><?php echo (int) $c->sources_checked; ?></span><span class="l">Sources Checked</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $c->valid_sources; ?></span><span class="l">Valid Sources</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $c->supporting_sources; ?></span><span class="l">Supporting</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $c->rejecting_sources; ?></span><span class="l">Rejecting</span></div>
+				<div class="iva-stat"><span class="n"><?php echo (int) $c->inconclusive_sources; ?></span><span class="l">Inconclusive</span></div>
+				<div class="iva-stat"><span class="n"><?php echo round( $c->avg_source_validity ); ?></span><span class="l">Avg Source Validity</span></div>
+				<div class="iva-stat"><span class="n" style="color:<?php echo esc_attr( $c->color ); ?>"><?php echo round( $c->human_reviewed && $c->human_override_score !== null ? $c->human_override_score : $c->final_score ); ?></span><span class="l">Final Veracity Score</span></div>
+			</div>
+			<p style="margin-top:10px"><span class="iva-badge" style="background:<?php echo esc_attr( $c->color ); ?>"><?php echo esc_html( $c->rating ); ?></span>
+			<?php if ( $c->human_reviewed ) : ?><span class="iva-pill">Human reviewed</span><?php endif; ?></p>
+			<p><?php echo esc_html( $c->explanation ); ?></p>
+			<?php if ( $c->human_notes ) : ?><p class="iva-muted"><em>Reviewer note:</em> <?php echo esc_html( $c->human_notes ); ?></p><?php endif; ?>
+
+			<?php
+			$srcs = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM $t_source WHERE claim_id=%d AND removed=0 ORDER BY validity_score DESC", $c->id ) );
+			if ( $srcs ) :
+			?>
+			<table class="iva-table">
+				<tr><th>Source</th><th>Tier</th><th>Validity</th><th>Stance</th><th>Date</th></tr>
+				<?php foreach ( $srcs as $src ) : ?>
+				<tr>
+					<td><a href="<?php echo esc_url( $src->url ); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html( $src->title ? $src->title : $src->domain ); ?></a><br><span class="iva-muted"><?php echo esc_html( $src->domain ); ?></span></td>
+					<td><?php echo esc_html( $src->tier_name ); ?></td>
+					<td><span class="iva-badge" style="background:<?php echo esc_attr( $src->validity_level === '' ? '#8B0000' : iva_validity_level( $src->validity_score )[1] ); ?>"><?php echo round( $src->validity_score ); ?> · <?php echo esc_html( iva_validity_level( $src->validity_score )[0] ); ?></span></td>
+					<td><?php echo esc_html( ucwords( str_replace( '_', ' ', $src->stance ) ) ); ?><?php echo $src->human_reclassified ? ' <span class="iva-muted">(reclassified)</span>' : ''; ?></td>
+					<td class="iva-muted"><?php echo esc_html( $src->published_date ); ?></td>
+				</tr>
+				<?php endforeach; ?>
+			</table>
+			<?php else : ?>
+				<p class="iva-muted">No sources recorded for this claim (search may be unconfigured — see Settings).</p>
+			<?php endif; ?>
+
+			<?php if ( $admin ) : iva_render_human_review_form( $c ); endif; ?>
+		</div>
+	<?php endforeach; ?>
+
+	<div class="iva-card">
+		<h3>Limitations</h3>
+		<p class="iva-muted">This agent evaluates the degree to which a claim is supported or rejected by available online evidence. It does not determine absolute truth. Some true claims may lack public sources; some false claims may be widely repeated online; paywalled sources may be inaccessible; some claims require expert interpretation or depend on definitions and measurement methods; source popularity does not equal source validity.</p>
+	</div>
+	<div class="iva-card">
+		<a class="button" href="<?php echo esc_url( add_query_arg( array( 'iva_action' => 'export', 'format' => 'csv', 'submission_id' => $submission_id ), admin_url( 'admin-ajax.php?action=iva_export' ) ) ); ?>">Export CSV</a>
+		&nbsp;
+		<a class="button" href="<?php echo esc_url( add_query_arg( array( 'iva_action' => 'export', 'format' => 'json', 'submission_id' => $submission_id ), admin_url( 'admin-ajax.php?action=iva_export' ) ) ); ?>">Export JSON</a>
+	</div>
+	<?php
+	return ob_get_clean();
+}
+
+function iva_render_human_review_form( $c ) {
+	?>
+	<form method="post" class="iva-card" style="background:#fafafa;margin-top:10px">
+		<?php wp_nonce_field( 'iva_human_review' ); ?>
+		<input type="hidden" name="claim_id" value="<?php echo (int) $c->id; ?>">
+		<h4>Human Review (Section 26)</h4>
+		<p>
+			<label>Override score (0-100, optional): <input type="number" min="0" max="100" name="override_score" value="<?php echo esc_attr( $c->human_override_score !== null ? $c->human_override_score : '' ); ?>" style="width:80px"></label>
+		</p>
+		<p><label>Notes:<br><textarea name="notes" rows="2" style="width:100%"><?php echo esc_textarea( $c->human_notes ); ?></textarea></label></p>
+		<p>
+			<label><input type="checkbox" name="out_of_scope" value="1" <?php checked( $c->out_of_scope, 1 ); ?>> Mark claim out of scope</label>
+			&nbsp;&nbsp;
+			<label><input type="checkbox" name="escalate" value="1" <?php checked( $c->escalated, 1 ); ?>> Escalate for expert review</label>
+		</p>
+		<button type="submit" name="iva_human_action" value="save" class="button button-primary">Save Review</button>
+	</form>
+	<?php
+}
+
+function iva_apply_human_review( $data ) {
+	global $wpdb;
+	$t_claim = $wpdb->prefix . 'iva_claims';
+	$claim_id = (int) $data['claim_id'];
+	$claim    = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $t_claim WHERE id=%d", $claim_id ) );
+	if ( ! $claim ) { return; }
+
+	$override = ( '' !== trim( $data['override_score'] ) ) ? max( 0, min( 100, (float) $data['override_score'] ) ) : null;
+	$notes    = sanitize_textarea_field( $data['notes'] );
+	$oos      = ! empty( $data['out_of_scope'] ) ? 1 : 0;
+	$esc      = ! empty( $data['escalate'] ) ? 1 : 0;
+
+	$update = array(
+		'human_reviewed'       => 1,
+		'human_override_score' => $override,
+		'human_notes'          => $notes,
+		'out_of_scope'         => $oos,
+		'escalated'            => $esc,
+		'updated_at'           => current_time( 'mysql' ),
+	);
+	if ( null !== $override ) {
+		list( $rating, $color, $conf ) = iva_rating_from_score( $override );
+		$update['rating']     = $rating;
+		$update['color']      = $color;
+		$update['confidence'] = $conf;
+	}
+	$wpdb->update( $t_claim, $update, array( 'id' => $claim_id ) );
+
+	iva_audit_log( $claim->submission_id, $claim_id, 'human_review', wp_json_encode( $update ) );
+}
+
+function iva_audit_log( $submission_id, $claim_id, $action, $details = '' ) {
+	global $wpdb;
+	$t_audit = $wpdb->prefix . 'iva_audit_log';
+	$user    = wp_get_current_user();
+	$wpdb->insert(
+		$t_audit,
+		array(
+			'submission_id' => (int) $submission_id,
+			'claim_id'      => (int) $claim_id,
+			'actor'         => $user && $user->exists() ? $user->user_login : 'system',
+			'action'        => $action,
+			'details'       => is_string( $details ) ? $details : wp_json_encode( $details ),
+			'created_at'    => current_time( 'mysql' ),
+		)
+	);
+}
+
+/* =========================================================================
+ * ADMIN: SOURCE REGISTRY  (the curated list of valid internet sources)
+ * ========================================================================= */
+function iva_render_sources() {
+	if ( ! current_user_can( 'manage_options' ) ) { return; }
+	global $wpdb;
+	$t_reg = $wpdb->prefix . 'iva_source_registry';
+
+	if ( isset( $_POST['iva_source_action'] ) && check_admin_referer( 'iva_source_registry' ) ) {
+		$action = sanitize_text_field( $_POST['iva_source_action'] );
+		if ( 'add' === $action ) {
+			$wpdb->insert(
+				$t_reg,
+				array(
+					'tier_rank'   => (int) $_POST['tier_rank'],
+					'tier_name'   => sanitize_text_field( $_POST['tier_name'] ),
+					'category'    => sanitize_text_field( $_POST['category'] ),
+					'base_weight' => max( 0, min( 100, (int) $_POST['base_weight'] ) ),
+					'domains'     => sanitize_textarea_field( $_POST['domains'] ),
+					'description' => sanitize_textarea_field( $_POST['description'] ),
+					'active'      => 1,
+					'is_default'  => 0,
+				)
+			);
+			echo '<div class="notice notice-success"><p>Source tier added.</p></div>';
+		} elseif ( 'update' === $action ) {
+			$id = (int) $_POST['id'];
+			$wpdb->update(
+				$t_reg,
+				array(
+					'tier_rank'   => (int) $_POST['tier_rank'],
+					'tier_name'   => sanitize_text_field( $_POST['tier_name'] ),
+					'category'    => sanitize_text_field( $_POST['category'] ),
+					'base_weight' => max( 0, min( 100, (int) $_POST['base_weight'] ) ),
+					'domains'     => sanitize_textarea_field( $_POST['domains'] ),
+					'description' => sanitize_textarea_field( $_POST['description'] ),
+					'active'      => isset( $_POST['active'] ) ? 1 : 0,
+				),
+				array( 'id' => $id )
+			);
+			echo '<div class="notice notice-success"><p>Source tier updated.</p></div>';
+		} elseif ( 'delete' === $action ) {
+			$wpdb->delete( $t_reg, array( 'id' => (int) $_POST['id'] ) );
+			echo '<div class="notice notice-success"><p>Source tier removed.</p></div>';
+		} elseif ( 'restore_defaults' === $action ) {
+			$wpdb->query( "DELETE FROM $t_reg WHERE is_default=1" );
+			iva_seed_default_sources();
+			echo '<div class="notice notice-success"><p>Default source tiers restored (custom tiers you added were kept).</p></div>';
+		}
+	}
+
+	$tiers = $wpdb->get_results( "SELECT * FROM $t_reg ORDER BY tier_rank ASC" );
+	iva_admin_css();
+	?>
+	<div class="wrap iva-wrap">
+		<h1>Source Registry</h1>
+		<p class="iva-muted">This is the curated list of valid internet sources the agent checks factual claims against, ordered per Section 24 (Source Quality Rules): government and primary records first, opinion and social media last. Edit weights, add your own trusted domains, or deactivate a tier without deleting it.</p>
+
+		<div class="iva-card">
+			<table class="iva-table">
+				<tr><th>Rank</th><th>Tier</th><th>Category</th><th>Weight</th><th>Domains</th><th>Active</th><th>Actions</th></tr>
+				<?php foreach ( $tiers as $t ) : ?>
+				<tr class="iva-tier-row <?php echo $t->active ? '' : 'inactive'; ?>">
+					<form method="post">
+						<?php wp_nonce_field( 'iva_source_registry' ); ?>
+						<input type="hidden" name="iva_source_action" value="update">
+						<input type="hidden" name="id" value="<?php echo (int) $t->id; ?>">
+						<td><input type="number" name="tier_rank" value="<?php echo (int) $t->tier_rank; ?>" style="width:55px"></td>
+						<td><input type="text" name="tier_name" value="<?php echo esc_attr( $t->tier_name ); ?>" style="width:100%"></td>
+						<td>
+							<select name="category">
+								<?php foreach ( array( 'primary', 'secondary', 'tertiary', 'opinion', 'low-reliability' ) as $cat ) : ?>
+								<option value="<?php echo esc_attr( $cat ); ?>" <?php selected( $t->category, $cat ); ?>><?php echo esc_html( ucfirst( $cat ) ); ?></option>
+								<?php endforeach; ?>
+							</select>
+						</td>
+						<td><input type="number" min="0" max="100" name="base_weight" value="<?php echo (int) $t->base_weight; ?>" style="width:60px"></td>
+						<td><textarea name="domains" rows="2" style="width:100%"><?php echo esc_textarea( $t->domains ); ?></textarea>
+							<div class="iva-muted"><?php echo esc_html( $t->description ); ?></div>
+						</td>
+						<td><input type="checkbox" name="active" <?php checked( $t->active, 1 ); ?>></td>
+						<td>
+							<button type="submit" class="button">Save</button>
+						</td>
+					</form>
+					<td>
+						<form method="post" onsubmit="return confirm('Delete this source tier?');">
+							<?php wp_nonce_field( 'iva_source_registry' ); ?>
+							<input type="hidden" name="iva_source_action" value="delete">
+							<input type="hidden" name="id" value="<?php echo (int) $t->id; ?>">
+							<button type="submit" class="button-link" style="color:#a00">Delete</button>
+						</form>
+					</td>
+				</tr>
+				<?php endforeach; ?>
+			</table>
+		</div>
+
+		<div class="iva-card">
+			<h2>Add a Source Tier</h2>
+			<form method="post">
+				<?php wp_nonce_field( 'iva_source_registry' ); ?>
+				<input type="hidden" name="iva_source_action" value="add">
+				<table class="form-table">
+					<tr><th>Rank</th><td><input type="number" name="tier_rank" value="15"></td></tr>
+					<tr><th>Tier name</th><td><input type="text" name="tier_name" style="width:300px" placeholder="e.g. State Government Portals"></td></tr>
+					<tr><th>Category</th><td>
+						<select name="category">
+							<?php foreach ( array( 'primary', 'secondary', 'tertiary', 'opinion', 'low-reliability' ) as $cat ) : ?>
+							<option value="<?php echo esc_attr( $cat ); ?>"><?php echo esc_html( ucfirst( $cat ) ); ?></option>
+							<?php endforeach; ?>
+						</select>
+					</td></tr>
+					<tr><th>Base weight (0-100)</th><td><input type="number" min="0" max="100" name="base_weight" value="60"></td></tr>
+					<tr><th>Domains (comma-separated, wildcards ok)</th><td><textarea name="domains" rows="2" style="width:100%" placeholder="e.g. *.mo.gov, mn.gov"></textarea></td></tr>
+					<tr><th>Description</th><td><textarea name="description" rows="2" style="width:100%"></textarea></td></tr>
+				</table>
+				<button type="submit" class="button button-primary">Add Tier</button>
+			</form>
+		</div>
+
+		<div class="iva-card">
+			<form method="post" onsubmit="return confirm('Restore built-in default tiers? Your custom tiers will not be removed.');">
+				<?php wp_nonce_field( 'iva_source_registry' ); ?>
+				<input type="hidden" name="iva_source_action" value="restore_defaults">
+				<button type="submit" class="button">Restore Built-in Defaults</button>
+			</form>
+		</div>
+	</div>
+	<?php
+}
+
+/* =========================================================================
+ * ADMIN: SETTINGS
+ * ========================================================================= */
+function iva_render_settings() {
+	if ( ! current_user_can( 'manage_options' ) ) { return; }
+
+	if ( isset( $_POST['iva_save_settings'] ) && check_admin_referer( 'iva_settings' ) ) {
+		$settings = iva_settings();
+		$settings['anthropic_api_key'] = sanitize_text_field( $_POST['anthropic_api_key'] );
+		$settings['anthropic_model']   = sanitize_text_field( $_POST['anthropic_model'] );
+		$settings['search_provider']   = sanitize_text_field( $_POST['search_provider'] );
+		$settings['google_cse_key']    = sanitize_text_field( $_POST['google_cse_key'] );
+		$settings['google_cse_cx']     = sanitize_text_field( $_POST['google_cse_cx'] );
+		$settings['bing_api_key']      = sanitize_text_field( $_POST['bing_api_key'] );
+		$settings['max_sources_simple']  = max( 1, (int) $_POST['max_sources_simple'] );
+		$settings['max_sources_complex'] = max( 1, (int) $_POST['max_sources_complex'] );
+		$settings['require_login']     = isset( $_POST['require_login'] ) ? 1 : 0;
+		$settings['notify_email']      = sanitize_email( $_POST['notify_email'] );
+		update_option( 'iva_settings', $settings );
+		echo '<div class="notice notice-success"><p>Settings saved.</p></div>';
+	}
+
+	if ( isset( $_POST['iva_danger_action'] ) && check_admin_referer( 'iva_danger_zone' ) ) {
+		global $wpdb;
+		foreach ( array( 'iva_submissions', 'iva_claims', 'iva_sources_used', 'iva_source_registry', 'iva_audit_log' ) as $t ) {
+			$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}$t" );
+		}
+		delete_option( 'iva_settings' );
+		delete_option( 'iva_uploads_dir_ready' );
+		iva_activate();
+		echo '<div class="notice notice-success"><p>All plugin data was reset to a fresh install.</p></div>';
+	}
+
+	$s = iva_settings();
+	iva_admin_css();
+	?>
+	<div class="wrap iva-wrap">
+		<h1>Settings</h1>
+
+		<div class="iva-card">
+			<h2>AI-Assisted Claim Extraction &amp; Stance Classification</h2>
+			<p class="iva-muted">Optional. If left blank, the plugin uses built-in heuristic rules (sentence patterns, keyword matching) to extract claims and classify evidence stance, per Sections 6 and 12. Adding an Anthropic API key improves accuracy of claim detection, normalization, and support/rejection classification. Claude's API model names change over time — check <a href="https://docs.claude.com" target="_blank" rel="noopener">docs.claude.com</a> for the current recommended model string.</p>
+			<form method="post">
+				<?php wp_nonce_field( 'iva_settings' ); ?>
+				<table class="form-table">
+					<tr><th>Anthropic API Key</th><td><input type="password" name="anthropic_api_key" value="<?php echo esc_attr( $s['anthropic_api_key'] ); ?>" style="width:400px" autocomplete="off"></td></tr>
+					<tr><th>Model</th><td><input type="text" name="anthropic_model" value="<?php echo esc_attr( $s['anthropic_model'] ); ?>" style="width:250px"></td></tr>
+
+					<tr><th colspan="2"><h3>Internet Search Provider (Section 8)</h3></th></tr>
+					<tr><th>Provider</th><td>
+						<select name="search_provider">
+							<option value="none" <?php selected( $s['search_provider'], 'none' ); ?>>None (heuristic / manual mode)</option>
+							<option value="google_cse" <?php selected( $s['search_provider'], 'google_cse' ); ?>>Google Programmable Search (Custom Search JSON API)</option>
+							<option value="bing" <?php selected( $s['search_provider'], 'bing' ); ?>>Bing Web Search API</option>
+						</select>
+					</td></tr>
+					<tr><th>Google CSE API Key</th><td><input type="password" name="google_cse_key" value="<?php echo esc_attr( $s['google_cse_key'] ); ?>" style="width:400px" autocomplete="off"></td></tr>
+					<tr><th>Google CSE Engine ID (cx)</th><td><input type="text" name="google_cse_cx" value="<?php echo esc_attr( $s['google_cse_cx'] ); ?>" style="width:400px"></td></tr>
+					<tr><th>Bing API Key</th><td><input type="password" name="bing_api_key" value="<?php echo esc_attr( $s['bing_api_key'] ); ?>" style="width:400px" autocomplete="off"></td></tr>
+
+					<tr><th colspan="2"><h3>Search Depth (Table 9 benchmarks)</h3></th></tr>
+					<tr><th>Max sources — simple claims</th><td><input type="number" name="max_sources_simple" value="<?php echo (int) $s['max_sources_simple']; ?>" min="1" max="10"> <span class="iva-muted">(spec benchmark: 5+)</span></td></tr>
+					<tr><th>Max sources — complex claims</th><td><input type="number" name="max_sources_complex" value="<?php echo (int) $s['max_sources_complex']; ?>" min="1" max="10"> <span class="iva-muted">(spec benchmark: 10+)</span></td></tr>
+
+					<tr><th colspan="2"><h3>Access &amp; Notifications</h3></th></tr>
+					<tr><th>Require login to submit</th><td><label><input type="checkbox" name="require_login" <?php checked( $s['require_login'], 1 ); ?>> Only logged-in users may use <code>[iva_submission_form]</code></label></td></tr>
+					<tr><th>Notify email</th><td><input type="email" name="notify_email" value="<?php echo esc_attr( $s['notify_email'] ); ?>" style="width:300px"></td></tr>
+				</table>
+				<button type="submit" name="iva_save_settings" class="button button-primary">Save Settings</button>
+			</form>
+		</div>
+
+		<div class="iva-card iva-danger">
+			<h2>Danger Zone</h2>
+			<p>Permanently deletes all submissions, claims, sources, the source registry, and the audit log, then reinstalls default tables and seed data. This cannot be undone.</p>
+			<form method="post" onsubmit="return confirm('This will permanently delete ALL Internet Veracity Application data. Continue?');">
+				<?php wp_nonce_field( 'iva_danger_zone' ); ?>
+				<button type="submit" name="iva_danger_action" class="button" style="border-color:#a00;color:#a00">Reset All Plugin Data</button>
+			</form>
+		</div>
+	</div>
+	<?php
+}
+
+/* =========================================================================
+ * FRONT END: SUBMISSION FORM SHORTCODE  (Section 5, Input Requirements /
+ * Section 20, User Interface Requirements: File upload panel, supported
+ * file type indicators, progress tracker)
+ * ========================================================================= */
+add_shortcode( 'iva_submission_form', 'iva_shortcode_form' );
+function iva_shortcode_form( $atts ) {
+	if ( iva_settings( 'require_login' ) && ! is_user_logged_in() ) {
+		return '<p>' . esc_html__( 'Please log in to submit content for verification.', 'internet-veracity-application' ) . '</p>';
+	}
+	wp_enqueue_style( 'iva-front', false );
+	ob_start();
+	?>
+	<div id="iva-form-wrap" class="iva-front-card">
+		<style>
+			.iva-front-card{max-width:720px;border:1px solid #ddd;border-radius:8px;padding:24px;font-family:inherit}
+			.iva-front-card h3{margin-top:0}
+			.iva-front-card label{display:block;font-weight:600;margin:14px 0 6px}
+			.iva-front-card textarea{width:100%;min-height:180px;padding:10px;box-sizing:border-box}
+			.iva-front-card input[type=text],.iva-front-card input[type=email],.iva-front-card select{width:100%;padding:8px;box-sizing:border-box}
+			.iva-front-card .iva-types{font-size:12px;color:#666;margin-top:4px}
+			.iva-front-card button{margin-top:18px;padding:10px 20px;font-weight:600;cursor:pointer}
+			#iva-progress{display:none;margin-top:16px}
+			#iva-progress .bar{height:8px;background:#eee;border-radius:4px;overflow:hidden}
+			#iva-progress .fill{height:100%;width:0;background:#228B22;transition:width .3s}
+			#iva-result-link{margin-top:16px;display:none}
+		</style>
+		<h3><?php esc_html_e( 'Submit Content for Veracity Verification', 'internet-veracity-application' ); ?></h3>
+		<p class="iva-types">Accepted: pasted text, .txt files, or a transcript of a speech, interview, podcast, presentation, briefing, lecture, or meeting. PDF/audio/video files can be attached, but if a text layer or transcript cannot be recovered automatically you will be asked to paste the transcript.</p>
+		<form id="iva-front-form" enctype="multipart/form-data">
+			<label for="iva_title"><?php esc_html_e( 'Title (optional)', 'internet-veracity-application' ); ?></label>
+			<input type="text" id="iva_title" name="title" placeholder="e.g. Q3 earnings call transcript">
+
+			<label for="iva_source_type"><?php esc_html_e( 'Content type', 'internet-veracity-application' ); ?></label>
+			<select id="iva_source_type" name="source_type">
+				<option value="text">Pasted text</option>
+				<option value="transcript">Transcript (speech/interview/podcast/meeting)</option>
+				<option value="pdf">PDF file</option>
+				<option value="audio">Audio recording</option>
+				<option value="video">Video recording</option>
+			</select>
+
+			<label for="iva_text"><?php esc_html_e( 'Paste text or transcript here', 'internet-veracity-application' ); ?></label>
+			<textarea id="iva_text" name="raw_text" placeholder="Paste the statement(s) you want checked..."></textarea>
+
+			<label for="iva_file"><?php esc_html_e( 'Or attach a file (.txt, .pdf, audio, video)', 'internet-veracity-application' ); ?></label>
+			<input type="file" id="iva_file" name="iva_file" accept=".txt,.pdf,audio/*,video/*">
+
+			<label for="iva_name"><?php esc_html_e( 'Your name (optional)', 'internet-veracity-application' ); ?></label>
+			<input type="text" id="iva_name" name="submitted_name">
+
+			<label for="iva_email"><?php esc_html_e( 'Your email (optional, for notification)', 'internet-veracity-application' ); ?></label>
+			<input type="email" id="iva_email" name="submitted_email">
+
+			<button type="submit"><?php esc_html_e( 'Check This Content', 'internet-veracity-application' ); ?></button>
+		</form>
+		<div id="iva-progress">
+			<p id="iva-progress-label">Extracting claims…</p>
+			<div class="bar"><div class="fill" id="iva-progress-fill"></div></div>
+		</div>
+		<p id="iva-error" style="color:#8B0000;display:none"></p>
+		<p id="iva-result-link"></p>
+	</div>
+	<script>
+	(function(){
+		var form = document.getElementById('iva-front-form');
+		if(!form) return;
+		form.addEventListener('submit', function(e){
+			e.preventDefault();
+			var progress = document.getElementById('iva-progress');
+			var fill = document.getElementById('iva-progress-fill');
+			var label = document.getElementById('iva-progress-label');
+			var errBox = document.getElementById('iva-error');
+			var resultBox = document.getElementById('iva-result-link');
+			errBox.style.display='none'; resultBox.style.display='none';
+			progress.style.display='block'; fill.style.width='10%'; label.textContent='Uploading…';
+
+			var fd = new FormData(form);
+			fd.append('action','iva_submit_content');
+			fd.append('_wpnonce','<?php echo esc_js( wp_create_nonce( 'iva_front_nonce' ) ); ?>');
+
+			fetch('<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>', {method:'POST', body: fd})
+				.then(function(r){ return r.json(); })
+				.then(function(res){
+					if(!res.success){
+						errBox.textContent = res.data && res.data.message ? res.data.message : 'Something went wrong.';
+						errBox.style.display='block';
+						progress.style.display='none';
+						return;
+					}
+					fill.style.width='60%'; label.textContent='Searching sources and scoring claims…';
+					var subId = res.data.submission_id;
+					var poll = setInterval(function(){
+						fetch('<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>?action=iva_get_status&submission_id='+subId+'&_wpnonce=<?php echo esc_js( wp_create_nonce( 'iva_front_nonce' ) ); ?>')
+							.then(function(r){return r.json();})
+							.then(function(st){
+								if(st.success && st.data.status === 'complete'){
+									clearInterval(poll);
+									fill.style.width='100%'; label.textContent='Done.';
+									resultBox.style.display='block';
+									resultBox.innerHTML = 'Your scorecard is ready — score <strong>'+Math.round(st.data.overall_score)+'</strong> ('+st.data.overall_rating+'). '
+										+ '<a href="'+st.data.view_url+'">View full scorecard</a>';
+								} else if (st.success && st.data.status === 'error') {
+									clearInterval(poll);
+									progress.style.display='none';
+									errBox.textContent = st.data.error_message || 'Processing failed.';
+									errBox.style.display='block';
+								}
+							});
+					}, 2000);
+				})
+				.catch(function(){
+					errBox.textContent = 'Network error. Please try again.';
+					errBox.style.display='block';
+					progress.style.display='none';
+				});
+		});
+	})();
+	</script>
+	<?php
+	return ob_get_clean();
+}
+
+/* Front-end results shortcode: [iva_results] reads ?iva_id=NN */
+add_shortcode( 'iva_results', 'iva_shortcode_results' );
+function iva_shortcode_results( $atts ) {
+	$id = isset( $_GET['iva_id'] ) ? (int) $_GET['iva_id'] : 0;
+	if ( ! $id ) {
+		return '<p>No submission specified.</p>';
+	}
+	iva_front_css();
+	return '<div class="iva-front-report">' . iva_render_report_html( $id, false ) . '</div>';
+}
+
+function iva_front_css() {
+	echo '<style>.iva-front-report .iva-card{border:1px solid #ddd;border-radius:8px;padding:20px;margin:16px 0}
+	.iva-front-report .iva-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+	.iva-front-report .iva-stat{background:#f6f7f7;border-radius:6px;padding:12px;text-align:center}
+	.iva-front-report .iva-stat .n{font-size:22px;font-weight:700;display:block}
+	.iva-front-report .iva-stat .l{font-size:11px;color:#666;text-transform:uppercase}
+	.iva-front-report .iva-badge{display:inline-block;padding:3px 10px;border-radius:999px;color:#fff;font-size:12px;font-weight:600}
+	.iva-front-report table{width:100%;border-collapse:collapse}
+	.iva-front-report th,.iva-front-report td{padding:6px 8px;border-bottom:1px solid #eee;text-align:left;font-size:13px}
+	.iva-front-report .iva-pill{display:inline-block;padding:2px 8px;border-radius:4px;background:#eee;font-size:11px;margin-right:4px}
+	.iva-front-report .iva-muted{color:#666;font-size:12px}</style>';
+}
+
+/* =========================================================================
+ * AJAX: SUBMIT CONTENT
+ * ========================================================================= */
+add_action( 'wp_ajax_iva_submit_content', 'iva_ajax_submit_content' );
+add_action( 'wp_ajax_nopriv_iva_submit_content', 'iva_ajax_submit_content' );
+function iva_ajax_submit_content() {
+	check_ajax_referer( 'iva_front_nonce' );
+
+	if ( iva_settings( 'require_login' ) && ! is_user_logged_in() ) {
+		wp_send_json_error( array( 'message' => 'You must be logged in to submit content.' ) );
+	}
+
+	$title           = isset( $_POST['title'] ) ? sanitize_text_field( $_POST['title'] ) : '';
+	$source_type     = isset( $_POST['source_type'] ) ? sanitize_text_field( $_POST['source_type'] ) : 'text';
+	$raw_text        = isset( $_POST['raw_text'] ) ? sanitize_textarea_field( wp_unslash( $_POST['raw_text'] ) ) : '';
+	$submitted_name  = isset( $_POST['submitted_name'] ) ? sanitize_text_field( $_POST['submitted_name'] ) : '';
+	$submitted_email = isset( $_POST['submitted_email'] ) ? sanitize_email( $_POST['submitted_email'] ) : '';
+	$original_filename = '';
+
+	if ( ! empty( $_FILES['iva_file']['name'] ) ) {
+		$extracted = iva_handle_file_upload( $_FILES['iva_file'], $source_type );
+		if ( is_wp_error( $extracted ) ) {
+			wp_send_json_error( array( 'message' => $extracted->get_error_message() ) );
+		}
+		$original_filename = $extracted['filename'];
+		if ( empty( $raw_text ) && ! empty( $extracted['text'] ) ) {
+			$raw_text = $extracted['text'];
+		}
+	}
+
+	if ( empty( trim( $raw_text ) ) ) {
+		wp_send_json_error( array( 'message' => 'Please paste text or upload a file with recoverable text. If you attached audio/video/scanned PDF and no text could be recovered, please paste a transcript instead.' ) );
+	}
+
+	global $wpdb;
+	$t_sub = $wpdb->prefix . 'iva_submissions';
+	$wpdb->insert(
+		$t_sub,
+		array(
+			'title'             => $title,
+			'source_type'       => $source_type,
+			'original_filename' => $original_filename,
+			'raw_text'          => $raw_text,
+			'status'            => 'pending',
+			'submitted_by'      => get_current_user_id(),
+			'submitted_name'    => $submitted_name,
+			'submitted_email'   => $submitted_email,
+			'submitted_at'      => current_time( 'mysql' ),
+		)
+	);
+	$submission_id = $wpdb->insert_id;
+	iva_audit_log( $submission_id, 0, 'submission_received', 'source_type=' . $source_type );
+
+	// Process synchronously. For very large documents a real deployment
+	// should hand this to WP-Cron/Action Scheduler; kept synchronous here
+	// so the single-file plugin has no external dependency.
+	iva_process_submission( $submission_id );
+
+	wp_send_json_success( array( 'submission_id' => $submission_id ) );
+}
+
+add_action( 'wp_ajax_iva_get_status', 'iva_ajax_get_status' );
+add_action( 'wp_ajax_nopriv_iva_get_status', 'iva_ajax_get_status' );
+function iva_ajax_get_status() {
+	check_ajax_referer( 'iva_front_nonce' );
+	global $wpdb;
+	$t_sub = $wpdb->prefix . 'iva_submissions';
+	$id = (int) $_GET['submission_id'];
+	$s = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $t_sub WHERE id=%d", $id ) );
+	if ( ! $s ) {
+		wp_send_json_error( array( 'message' => 'Not found' ) );
+	}
+	$view_url = add_query_arg( 'iva_id', $id, iva_results_page_url() );
+	wp_send_json_success( array(
+		'status'         => $s->status,
+		'overall_score'  => (float) $s->overall_score,
+		'overall_rating' => $s->overall_rating,
+		'error_message'  => $s->error_message,
+		'view_url'       => $view_url,
+	) );
+}
+
+function iva_results_page_url() {
+	$pages = get_posts( array( 'post_type' => 'page', 'meta_query' => array(), 's' => '', 'numberposts' => 50 ) );
+	global $wpdb;
+	$page_id = $wpdb->get_var( "SELECT ID FROM {$wpdb->posts} WHERE post_status='publish' AND post_content LIKE '%[iva_results]%' LIMIT 1" );
+	if ( $page_id ) {
+		return get_permalink( $page_id );
+	}
+	return admin_url( 'admin.php?page=iva-scorecard' );
+}
+
+/* File handling: .txt read directly. PDF: best-effort text-stream scrape
+ * (works for many non-scanned PDFs without external libraries; scanned/
+ * image PDFs will not yield text — user is asked to paste a transcript).
+ * Audio/video: stored only; no built-in transcription (Section 29 limitation
+ * is disclosed to the user in the form). */
+function iva_handle_file_upload( $file, $source_type ) {
+	if ( $file['error'] !== UPLOAD_ERR_OK ) {
+		return new WP_Error( 'upload_error', 'File upload failed.' );
+	}
+	$max_bytes = 20 * 1024 * 1024;
+	if ( $file['size'] > $max_bytes ) {
+		return new WP_Error( 'too_large', 'File is larger than the 20MB limit.' );
+	}
+
+	$upload_dir = wp_upload_dir();
+	$dest_dir   = trailingslashit( $upload_dir['basedir'] ) . 'iva-private';
+	wp_mkdir_p( $dest_dir );
+
+	$filename = sanitize_file_name( $file['name'] );
+	$ext      = strtolower( pathinfo( $filename, PATHINFO_EXTENSION ) );
+	$allowed  = array( 'txt', 'pdf', 'mp3', 'wav', 'm4a', 'mp4', 'mov', 'webm', 'ogg' );
+	if ( ! in_array( $ext, $allowed, true ) ) {
+		return new WP_Error( 'bad_type', 'Unsupported file type: .' . $ext );
+	}
+
+	$dest = trailingslashit( $dest_dir ) . uniqid( 'iva_' ) . '_' . $filename;
+	if ( ! move_uploaded_file( $file['tmp_name'], $dest ) ) {
+		return new WP_Error( 'move_failed', 'Could not store uploaded file.' );
+	}
+
+	$text = '';
+	if ( 'txt' === $ext ) {
+		$text = file_get_contents( $dest );
+	} elseif ( 'pdf' === $ext ) {
+		$text = iva_best_effort_pdf_text( $dest );
+	}
+	// audio/mp3/wav/m4a/mp4/mov/webm/ogg: no built-in transcription. $text stays ''.
+
+	return array( 'filename' => $filename, 'text' => $text );
+}
+
+/**
+ * Best-effort PDF text extraction without external binaries or libraries.
+ * Scans for FlateDecode streams and inflates them, then pulls text shown
+ * in Tj/TJ operators. Works for many simple, non-scanned PDFs; will return
+ * an empty string for scanned/image-only PDFs or heavily compressed/encrypted
+ * files, in which case the UI asks the user to paste text instead.
+ */
+function iva_best_effort_pdf_text( $path ) {
+	$raw = file_get_contents( $path );
+	if ( false === $raw ) { return ''; }
+	$text = '';
+
+	if ( preg_match_all( '/stream\r?\n(.*?)\r?\nendstream/s', $raw, $matches ) ) {
+		foreach ( $matches[1] as $stream ) {
+			$decoded = @gzuncompress( $stream );
+			if ( false === $decoded ) {
+				$decoded = @gzinflate( $stream );
+			}
+			if ( false === $decoded ) { continue; }
+			if ( preg_match_all( '/\((.*?)(?<!\\\\)\)\s*Tj/s', $decoded, $tj ) ) {
+				foreach ( $tj[1] as $chunk ) {
+					$text .= iva_clean_pdf_string( $chunk ) . ' ';
+				}
+			}
+			if ( preg_match_all( '/\[(.*?)\]\s*TJ/s', $decoded, $tja ) ) {
+				foreach ( $tja[1] as $arr ) {
+					if ( preg_match_all( '/\((.*?)(?<!\\\\)\)/s', $arr, $parts ) ) {
+						foreach ( $parts[1] as $p ) {
+							$text .= iva_clean_pdf_string( $p );
+						}
+						$text .= ' ';
+					}
+				}
+			}
+		}
+	}
+	return trim( preg_replace( '/\s+/', ' ', $text ) );
+}
+function iva_clean_pdf_string( $s ) {
+	$s = str_replace( array( '\\(', '\\)', '\\\\' ), array( '(', ')', '\\' ), $s );
+	return $s;
+}
+
+/* =========================================================================
+ * CORE PIPELINE  (Section 4: Functional Overview — the multi-stage workflow)
+ * ========================================================================= */
+function iva_process_submission( $submission_id ) {
+	global $wpdb;
+	$t_sub = $wpdb->prefix . 'iva_submissions';
+	$t_claim = $wpdb->prefix . 'iva_claims';
+
+	$wpdb->update( $t_sub, array( 'status' => 'processing' ), array( 'id' => $submission_id ) );
+	iva_audit_log( $submission_id, 0, 'processing_started' );
+
+	$s = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $t_sub WHERE id=%d", $submission_id ) );
+	if ( ! $s ) { return; }
+
+	try {
+		// Clear any prior claims (reprocess case)
+		$old_ids = $wpdb->get_col( $wpdb->prepare( "SELECT id FROM $t_claim WHERE submission_id=%d", $submission_id ) );
+		if ( $old_ids ) {
+			$in = implode( ',', array_map( 'intval', $old_ids ) );
+			$wpdb->query( "DELETE FROM {$wpdb->prefix}iva_sources_used WHERE claim_id IN ($in)" );
+			$wpdb->query( $wpdb->prepare( "DELETE FROM $t_claim WHERE submission_id=%d", $submission_id ) );
+		}
+
+		// Stage: Claim detection + normalization (Sections 6 & 7)
+		$claims = iva_extract_claims( $s->raw_text );
+
+		$rollup = array(
+			'claims_detected' => count( $claims ),
+			'claims_checkable' => 0,
+			'claims_verified' => 0,
+			'claims_mostly_supported' => 0,
+			'claims_mixed' => 0,
+			'claims_weak' => 0,
+			'claims_rejected' => 0,
+			'claims_not_checkable' => 0,
+			'sources_checked_total' => 0,
+			'validity_sum' => 0,
+			'validity_count' => 0,
+			'score_sum' => 0,
+			'score_count' => 0,
+		);
+
+		$n = 0;
+		foreach ( $claims as $claim ) {
+			$n++;
+			$code = 'C-' . str_pad( $n, 3, '0', STR_PAD_LEFT );
+
+			if ( empty( $claim['checkable'] ) ) {
+				$rollup['claims_not_checkable']++;
+				$wpdb->insert( $t_claim, array(
+					'submission_id'   => $submission_id,
+					'claim_code'      => $code,
+					'original_claim'  => $claim['text'],
+					'normalized_claim'=> '',
+					'claim_type'      => $claim['type'],
+					'checkable'       => 0,
+					'exclude_reason'  => $claim['exclude_reason'],
+					'created_at'      => current_time( 'mysql' ),
+				) );
+				continue;
+			}
+
+			$rollup['claims_checkable']++;
+
+			// Stage: normalization
+			$normalized = iva_normalize_claim( $claim['text'] );
+
+			// Stage: internet search (Section 8)
+			$risk = iva_estimate_risk_level( $claim['text'] );
+			$search_results = iva_search_web_for_claim( $normalized ? $normalized : $claim['text'], $risk );
+
+			// Stage: source scoring + stance classification (Sections 9-12)
+			$scored_sources = array();
+			foreach ( $search_results as $r ) {
+				$tier = iva_match_source_tier( $r['url'] );
+				$validity = iva_score_source_validity( $r, $tier );
+				$stance = iva_classify_stance( $claim['text'], $r['snippet'] );
+				$scored_sources[] = array_merge( $r, array(
+					'tier_name'      => $tier['tier_name'],
+					'validity_score' => $validity,
+					'stance'         => $stance,
+				) );
+			}
+
+			// Stage: veracity scoring (Section 13/14)
+			$computed = iva_compute_veracity( $scored_sources, $risk );
+
+			list( $rating, $color, $confidence ) = iva_rating_from_score( $computed['final_score'] );
+
+			$claim_id_insert = $wpdb->insert( $t_claim, array(
+				'submission_id'        => $submission_id,
+				'claim_code'           => $code,
+				'original_claim'       => $claim['text'],
+				'normalized_claim'     => $normalized,
+				'claim_type'           => $claim['type'],
+				'checkable'            => 1,
+				'risk_level'           => $risk,
+				'sources_checked'      => count( $scored_sources ),
+				'valid_sources'        => $computed['valid_sources'],
+				'supporting_sources'   => $computed['supporting'],
+				'rejecting_sources'    => $computed['rejecting'],
+				'inconclusive_sources' => $computed['inconclusive'],
+				'avg_source_validity'  => $computed['avg_validity'],
+				'weighted_support'     => $computed['weighted_support'],
+				'weighted_rejection'   => $computed['weighted_rejection'],
+				'final_score'          => $computed['final_score'],
+				'rating'               => $rating,
+				'confidence'           => $confidence,
+				'color'                => $color,
+				'explanation'          => $computed['explanation'],
+				'created_at'           => current_time( 'mysql' ),
+			) );
+			$claim_id = $wpdb->insert_id;
+
+			foreach ( $scored_sources as $src ) {
+				$level = iva_validity_level( $src['validity_score'] );
+				$wpdb->insert( $wpdb->prefix . 'iva_sources_used', array(
+					'claim_id'       => $claim_id,
+					'url'            => $src['url'],
+					'domain'         => $src['domain'],
+					'title'          => $src['title'],
+					'snippet'        => $src['snippet'],
+					'published_date' => isset( $src['date'] ) ? $src['date'] : '',
+					'tier_name'      => $src['tier_name'],
+					'validity_score' => $src['validity_score'],
+					'validity_level' => $level[0],
+					'stance'         => $src['stance'],
+					'created_at'     => current_time( 'mysql' ),
+				) );
+			}
+
+			$rollup['sources_checked_total'] += count( $scored_sources );
+			if ( count( $scored_sources ) ) {
+				$rollup['validity_sum'] += $computed['avg_validity'];
+				$rollup['validity_count']++;
+			}
+			$rollup['score_sum'] += $computed['final_score'];
+			$rollup['score_count']++;
+
+			if ( 'Verified' === $rating ) { $rollup['claims_verified']++; }
+			elseif ( 'Mostly Supported' === $rating ) { $rollup['claims_mostly_supported']++; }
+			elseif ( in_array( $rating, array( 'Moderately Supported', 'Mixed / Unclear' ), true ) ) { $rollup['claims_mixed']++; }
+			elseif ( 'Weak / Likely False' === $rating ) { $rollup['claims_weak']++; }
+			elseif ( 'Rejected / Unsupported' === $rating ) { $rollup['claims_rejected']++; }
+		}
+
+		$overall_score = $rollup['score_count'] ? ( $rollup['score_sum'] / $rollup['score_count'] ) : 0;
+		list( $overall_rating, $overall_color ) = iva_overall_rating_from_score( $overall_score );
+
+		$wpdb->update( $t_sub, array(
+			'status'                  => 'complete',
+			'processed_at'            => current_time( 'mysql' ),
+			'claims_detected'         => $rollup['claims_detected'],
+			'claims_checkable'        => $rollup['claims_checkable'],
+			'claims_verified'         => $rollup['claims_verified'],
+			'claims_mostly_supported' => $rollup['claims_mostly_supported'],
+			'claims_mixed'            => $rollup['claims_mixed'],
+			'claims_weak'             => $rollup['claims_weak'],
+			'claims_rejected'         => $rollup['claims_rejected'],
+			'claims_not_checkable'    => $rollup['claims_not_checkable'],
+			'sources_checked_total'   => $rollup['sources_checked_total'],
+			'avg_source_validity'     => $rollup['validity_count'] ? ( $rollup['validity_sum'] / $rollup['validity_count'] ) : 0,
+			'overall_score'           => $overall_score,
+			'overall_rating'          => $overall_rating,
+			'overall_color'           => $overall_color,
+		), array( 'id' => $submission_id ) );
+
+		iva_audit_log( $submission_id, 0, 'processing_complete', 'score=' . round( $overall_score ) );
+
+		$email = $s->submitted_email ? $s->submitted_email : iva_settings( 'notify_email' );
+		if ( $email ) {
+			$link = add_query_arg( 'iva_id', $submission_id, iva_results_page_url() );
+			wp_mail( $email, 'Your veracity scorecard is ready', "Overall score: " . round( $overall_score ) . " (" . $overall_rating . ")\n\nView the full scorecard: " . $link );
+		}
+	} catch ( Exception $e ) {
+		$wpdb->update( $t_sub, array( 'status' => 'error', 'error_message' => $e->getMessage() ), array( 'id' => $submission_id ) );
+		iva_audit_log( $submission_id, 0, 'processing_error', $e->getMessage() );
+	}
+}
+
+/* =========================================================================
+ * CLAIM EXTRACTION  (Section 6/7)
+ * ========================================================================= */
+function iva_extract_claims( $text ) {
+	$api_key = iva_settings( 'anthropic_api_key' );
+	if ( $api_key ) {
+		$ai = iva_ai_extract_claims( $text, $api_key );
+		if ( ! is_wp_error( $ai ) && ! empty( $ai ) ) {
+			return $ai;
+		}
+	}
+	return iva_heuristic_extract_claims( $text );
+}
+
+function iva_ai_extract_claims( $text, $api_key ) {
+	$model = iva_settings( 'anthropic_model' );
+	$prompt = "You are the claim-extraction stage of a fact-verification agent.\n"
+		. "Read the SOURCE TEXT below and extract a JSON array of factual assertions.\n"
+		. "A factual assertion is a statement that can reasonably be checked against external evidence "
+		. "(numbers, dates, named entities, events, comparisons). Exclude opinions, predictions, personal beliefs, "
+		. "hypotheticals, jokes, rhetorical statements, and value judgments -- but still list them with checkable=false and an exclude_reason.\n\n"
+		. "Return ONLY a JSON array, no prose, no markdown fences. Each item:\n"
+		. "{\"text\": \"...\", \"checkable\": true|false, \"type\": \"quantitative|event|historical|scientific|legal|corporate|political|technical|opinion|prediction|other\", \"exclude_reason\": \"\"}\n\n"
+		. "SOURCE TEXT:\n" . substr( $text, 0, 12000 );
+
+	$resp = iva_anthropic_call( $prompt, $api_key, $model, 2000 );
+	if ( is_wp_error( $resp ) ) { return $resp; }
+
+	$json = iva_extract_json_array( $resp );
+	if ( ! $json ) { return array(); }
+
+	$out = array();
+	foreach ( $json as $item ) {
+		if ( empty( $item['text'] ) ) { continue; }
+		$out[] = array(
+			'text'           => wp_strip_all_tags( $item['text'] ),
+			'checkable'      => ! empty( $item['checkable'] ),
+			'type'           => isset( $item['type'] ) ? $item['type'] : 'other',
+			'exclude_reason' => isset( $item['exclude_reason'] ) ? $item['exclude_reason'] : '',
+		);
+	}
+	return $out;
+}
+
+/**
+ * Heuristic fallback claim extractor (no AI key configured). Splits into
+ * sentences and applies pattern rules from Section 6: keeps sentences with
+ * numbers/dates/named-entity-like capitalization or factual verbs, and
+ * flags/excludes sentences carrying opinion, prediction, or rhetorical markers.
+ */
+function iva_heuristic_extract_claims( $text ) {
+	$text = trim( preg_replace( '/\s+/', ' ', wp_strip_all_tags( $text ) ) );
+	if ( '' === $text ) { return array(); }
+
+	$sentences = preg_split( '/(?<=[.!?])\s+(?=[A-Z0-9"\x{201C}])/u', $text );
+	$sentences = array_filter( array_map( 'trim', $sentences ) );
+
+	$opinion_markers = array( '/\bI think\b/i', '/\bI believe\b/i', '/\bin my opinion\b/i', '/\bshould\b/i', '/\bmight\b/i', '/\bcould\b/i', '/\bwould be\b/i', '/\bbest\b/i', '/\bworst\b/i', '/\bmaybe\b/i', '/\bprobably\b/i', '/\bI feel\b/i', '/\bwe expect\b/i', '/\bwill likely\b/i' );
+	$prediction_markers = array( '/\bwill\b.*\bby 20\d\d\b/i', '/\bexpected to\b/i', '/\bforecast\b/i', '/\bprojected to\b/i' );
+	$factual_signal = '/\b(\d+(\.\d+)?\s?(percent|%|billion|million|thousand)?|\b(19|20)\d{2}\b|announced|passed|awarded|reported|increased|decreased|filed|approved|launched|acquired|signed|revenue|unemployment|contract|law|regulation)\b/i';
+
+	$out = array();
+	foreach ( $sentences as $sentence ) {
+		if ( strlen( $sentence ) < 8 ) { continue; }
+
+		$is_opinion = false;
+		foreach ( $opinion_markers as $pat ) {
+			if ( preg_match( $pat, $sentence ) ) { $is_opinion = true; break; }
+		}
+		$is_prediction = false;
+		foreach ( $prediction_markers as $pat ) {
+			if ( preg_match( $pat, $sentence ) ) { $is_prediction = true; break; }
+		}
+		$is_question = ( substr( trim( $sentence ), -1 ) === '?' );
+		$has_factual_signal = (bool) preg_match( $factual_signal, $sentence );
+
+		if ( $is_opinion ) {
+			$out[] = array( 'text' => $sentence, 'checkable' => false, 'type' => 'opinion', 'exclude_reason' => 'Opinion / value judgment' );
+		} elseif ( $is_prediction ) {
+			$out[] = array( 'text' => $sentence, 'checkable' => false, 'type' => 'prediction', 'exclude_reason' => 'Prediction / forward-looking statement' );
+		} elseif ( $is_question ) {
+			$out[] = array( 'text' => $sentence, 'checkable' => false, 'type' => 'other', 'exclude_reason' => 'Question, not an assertion' );
+		} elseif ( $has_factual_signal ) {
+			$type = 'other';
+			if ( preg_match( '/\d+(\.\d+)?\s?(percent|%|billion|million|thousand)/i', $sentence ) ) { $type = 'quantitative'; }
+			elseif ( preg_match( '/\b(19|20)\d{2}\b/', $sentence ) ) { $type = 'historical'; }
+			elseif ( preg_match( '/announced|launched|awarded|signed|acquired/i', $sentence ) ) { $type = 'event'; }
+			elseif ( preg_match( '/law|regulation|filed|court|lawsuit/i', $sentence ) ) { $type = 'legal'; }
+			elseif ( preg_match( '/revenue|contract|acquisition|earnings/i', $sentence ) ) { $type = 'corporate'; }
+			$out[] = array( 'text' => $sentence, 'checkable' => true, 'type' => $type, 'exclude_reason' => '' );
+		} else {
+			$out[] = array( 'text' => $sentence, 'checkable' => false, 'type' => 'other', 'exclude_reason' => 'No checkable factual signal detected' );
+		}
+	}
+	return $out;
+}
+
+/* Section 7: Claim Normalization */
+function iva_normalize_claim( $claim_text ) {
+	$api_key = iva_settings( 'anthropic_api_key' );
+	if ( $api_key ) {
+		$model = iva_settings( 'anthropic_model' );
+		$prompt = "Rewrite the following factual claim as a clean, neutral verification query capturing the main subject, timeframe, geography, named organization/person, numeric values, the event or action asserted, and any implied comparison. "
+			. "Return ONLY the rewritten sentence, no quotes, no preamble.\n\nCLAIM: " . $claim_text;
+		$resp = iva_anthropic_call( $prompt, $api_key, $model, 300 );
+		if ( ! is_wp_error( $resp ) && trim( $resp ) ) {
+			return trim( $resp, " \t\n\r\0\x0B\"" );
+		}
+	}
+	// Heuristic normalization: strip filler, keep as declarative verification target.
+	$n = preg_replace( '/^(and|but|so|also)\s+/i', '', $claim_text );
+	$n = rtrim( $n, '.!' );
+	return 'Verify: ' . $n;
+}
+
+/* Section 25: Claim Risk Levels */
+function iva_estimate_risk_level( $claim_text ) {
+	if ( preg_match( '/\b(death|die|fatal|injur|outbreak|disease|drug|vaccine|safety recall|emergency|attack|weapon)\b/i', $claim_text ) ) {
+		return 'Critical';
+	}
+	if ( preg_match( '/\b(law|court|lawsuit|regulation|compliance|SEC|fraud|contract award|policy|election|public health|financial statement|earnings|revenue)\b/i', $claim_text ) ) {
+		return 'High';
+	}
+	if ( preg_match( '/\b(company|business|market share|reputation|announce|launch|product)\b/i', $claim_text ) ) {
+		return 'Medium';
+	}
+	return 'Low';
+}
+
+/* =========================================================================
+ * INTERNET SEARCH  (Section 8: Internet Verification Process)
+ * ========================================================================= */
+function iva_search_web_for_claim( $normalized_claim, $risk = 'Low' ) {
+	$provider = iva_settings( 'search_provider' );
+	$is_complex = in_array( $risk, array( 'High', 'Critical' ), true );
+	$limit = $is_complex ? iva_settings( 'max_sources_complex' ) : iva_settings( 'max_sources_simple' );
+
+	$subject = preg_replace( '/^Verify:\s*/', '', $normalized_claim );
+
+	// Section 8 example search patterns, balanced for confirmation AND contradiction.
+	$patterns = array(
+		$subject . ' official data',
+		$subject . ' report',
+		$subject . ' fact check',
+		$subject . ' false',
+		$subject . ' government data',
+	);
+
+	$results = array();
+	if ( 'google_cse' === $provider && iva_settings( 'google_cse_key' ) && iva_settings( 'google_cse_cx' ) ) {
+		foreach ( $patterns as $q ) {
+			if ( count( $results ) >= $limit ) { break; }
+			$batch = iva_google_cse_search( $q, $limit - count( $results ) );
+			$results = array_merge( $results, $batch );
+		}
+	} elseif ( 'bing' === $provider && iva_settings( 'bing_api_key' ) ) {
+		foreach ( $patterns as $q ) {
+			if ( count( $results ) >= $limit ) { break; }
+			$batch = iva_bing_search( $q, $limit - count( $results ) );
+			$results = array_merge( $results, $batch );
+		}
+	}
+	// If no provider configured, $results stays empty; the UI clearly states
+	// search is unconfigured rather than fabricating sources.
+
+	// De-duplicate by domain+title
+	$seen = array();
+	$deduped = array();
+	foreach ( $results as $r ) {
+		$key = $r['domain'] . '|' . substr( $r['title'], 0, 40 );
+		if ( isset( $seen[ $key ] ) ) { continue; }
+		$seen[ $key ] = true;
+		$deduped[] = $r;
+	}
+	return array_slice( $deduped, 0, $limit );
+}
+
+function iva_google_cse_search( $query, $num ) {
+	$num = max( 1, min( 10, $num ) );
+	$url = add_query_arg( array(
+		'key' => iva_settings( 'google_cse_key' ),
+		'cx'  => iva_settings( 'google_cse_cx' ),
+		'q'   => $query,
+		'num' => $num,
+	), 'https://www.googleapis.com/customsearch/v1' );
+
+	$resp = wp_remote_get( $url, array( 'timeout' => 15 ) );
+	if ( is_wp_error( $resp ) ) { return array(); }
+	$body = json_decode( wp_remote_retrieve_body( $resp ), true );
+	if ( empty( $body['items'] ) ) { return array(); }
+
+	$out = array();
+	foreach ( $body['items'] as $item ) {
+		$out[] = array(
+			'url'     => $item['link'],
+			'domain'  => wp_parse_url( $item['link'], PHP_URL_HOST ),
+			'title'   => isset( $item['title'] ) ? $item['title'] : '',
+			'snippet' => isset( $item['snippet'] ) ? $item['snippet'] : '',
+			'date'    => '',
+		);
+	}
+	return $out;
+}
+
+function iva_bing_search( $query, $num ) {
+	$num = max( 1, min( 10, $num ) );
+	$url = add_query_arg( array( 'q' => $query, 'count' => $num ), 'https://api.bing.microsoft.com/v7.0/search' );
+	$resp = wp_remote_get( $url, array(
+		'timeout' => 15,
+		'headers' => array( 'Ocp-Apim-Subscription-Key' => iva_settings( 'bing_api_key' ) ),
+	) );
+	if ( is_wp_error( $resp ) ) { return array(); }
+	$body = json_decode( wp_remote_retrieve_body( $resp ), true );
+	if ( empty( $body['webPages']['value'] ) ) { return array(); }
+
+	$out = array();
+	foreach ( $body['webPages']['value'] as $item ) {
+		$out[] = array(
+			'url'     => $item['url'],
+			'domain'  => wp_parse_url( $item['url'], PHP_URL_HOST ),
+			'title'   => isset( $item['name'] ) ? $item['name'] : '',
+			'snippet' => isset( $item['snippet'] ) ? $item['snippet'] : '',
+			'date'    => isset( $item['dateLastCrawled'] ) ? $item['dateLastCrawled'] : '',
+		);
+	}
+	return $out;
+}
+
+/* =========================================================================
+ * SOURCE MATCHING & VALIDITY SCORING (Sections 9, 10, 11, 24)
+ * ========================================================================= */
+function iva_match_source_tier( $url ) {
+	global $wpdb;
+	$t_reg = $wpdb->prefix . 'iva_source_registry';
+	$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+	$tiers = $wpdb->get_results( "SELECT * FROM $t_reg WHERE active=1 ORDER BY tier_rank ASC" );
+
+	foreach ( $tiers as $tier ) {
+		$domains = array_map( 'trim', explode( ',', $tier->domains ) );
+		foreach ( $domains as $d ) {
+			$d = strtolower( $d );
+			if ( '' === $d ) { continue; }
+			if ( strpos( $d, '*' ) !== false ) {
+				$pattern = '/' . str_replace( '\*', '.*', preg_quote( $d, '/' ) ) . '$/';
+				if ( preg_match( $pattern, $host ) ) {
+					return array( 'tier_name' => $tier->tier_name, 'base_weight' => (int) $tier->base_weight, 'category' => $tier->category );
+				}
+			} elseif ( false !== strpos( $host, $d ) ) {
+				return array( 'tier_name' => $tier->tier_name, 'base_weight' => (int) $tier->base_weight, 'category' => $tier->category );
+			}
+		}
+	}
+
+	// Unmatched domain: apply generic TLD heuristics as a conservative fallback.
+	if ( preg_match( '/\.gov$/', $host ) )  { return array( 'tier_name' => 'Government (unlisted)', 'base_weight' => 90, 'category' => 'primary' ); }
+	if ( preg_match( '/\.edu$/', $host ) )  { return array( 'tier_name' => 'Academic (unlisted)', 'base_weight' => 72, 'category' => 'secondary' ); }
+	if ( preg_match( '/\.org$/', $host ) )  { return array( 'tier_name' => 'Organization (unlisted)', 'base_weight' => 55, 'category' => 'tertiary' ); }
+	return array( 'tier_name' => 'Unclassified Web Source', 'base_weight' => 35, 'category' => 'tertiary' );
+}
+
+function iva_score_source_validity( $result, $tier ) {
+	$score = $tier['base_weight'];
+
+	$title_snippet = strtolower( $result['title'] . ' ' . $result['snippet'] );
+
+	// Downgrade flags per Section 24.
+	$flags = iva_downgrade_flags();
+	if ( preg_match( '/\banonymous\b/', $title_snippet ) ) { $score += $flags['anonymous']; }
+	if ( preg_match( '/\bunverified\b|\bunconfirmed\b/', $title_snippet ) ) { $score += $flags['unsourced']; }
+	if ( preg_match( '/\bopinion\b|\beditorial\b|\bblog\b/', $title_snippet ) && 'primary' !== $tier['category'] ) { $score += $flags['heavily_biased'] / 2; }
+	if ( ! empty( $result['date'] ) ) {
+		$year = (int) date( 'Y', strtotime( $result['date'] ) );
+		if ( $year && $year < (int) date( 'Y' ) - 10 ) { $score += $flags['outdated']; }
+	}
+	if ( preg_match( '/you won.t believe|shocking truth|the real reason/i', $result['title'] ) ) { $score += $flags['misleading_title']; }
+
+	return max( 0, min( 100, round( $score ) ) );
+}
+
+/* =========================================================================
+ * EVIDENCE STANCE CLASSIFICATION (Section 12)
+ * ========================================================================= */
+function iva_classify_stance( $claim_text, $snippet ) {
+	$api_key = iva_settings( 'anthropic_api_key' );
+	if ( $api_key && $snippet ) {
+		$model = iva_settings( 'anthropic_model' );
+		$prompt = "Claim: \"$claim_text\"\nSource snippet: \"$snippet\"\n\n"
+			. "Classify the source's relationship to the claim as exactly one of: supports, partially_supports, rejects, partially_rejects, inconclusive, not_relevant. "
+			. "Reply with ONLY that one word/phrase, nothing else.";
+		$resp = iva_anthropic_call( $prompt, $api_key, $model, 20 );
+		if ( ! is_wp_error( $resp ) ) {
+			$val = strtolower( trim( $resp ) );
+			$val = preg_replace( '/[^a-z_]/', '', $val );
+			if ( in_array( $val, array( 'supports', 'partially_supports', 'rejects', 'partially_rejects', 'inconclusive', 'not_relevant' ), true ) ) {
+				return $val;
+			}
+		}
+	}
+	return iva_heuristic_stance( $claim_text, $snippet );
+}
+
+function iva_heuristic_stance( $claim_text, $snippet ) {
+	if ( empty( $snippet ) ) { return 'not_relevant'; }
+	$snippet_l = strtolower( $snippet );
+
+	$negations = array( 'false', 'incorrect', 'not true', 'debunk', 'no evidence', 'disputed', 'denies', 'refute', 'myth' );
+	foreach ( $negations as $n ) {
+		if ( false !== strpos( $snippet_l, $n ) ) { return 'rejects'; }
+	}
+
+	// crude keyword overlap between claim and snippet
+	$claim_words = array_unique( array_filter( preg_split( '/\W+/', strtolower( $claim_text ) ), function ( $w ) {
+		return strlen( $w ) > 4;
+	} ) );
+	$overlap = 0;
+	foreach ( $claim_words as $w ) {
+		if ( false !== strpos( $snippet_l, $w ) ) { $overlap++; }
+	}
+	$ratio = count( $claim_words ) ? $overlap / count( $claim_words ) : 0;
+
+	if ( $ratio >= 0.5 ) { return 'supports'; }
+	if ( $ratio >= 0.25 ) { return 'partially_supports'; }
+	if ( $ratio > 0 ) { return 'inconclusive'; }
+	return 'not_relevant';
+}
+
+/* =========================================================================
+ * VERACITY SCORING FORMULA (Section 13, 14; Table 7 weighting)
+ * ========================================================================= */
+function iva_compute_veracity( $sources, $risk = 'Low' ) {
+	$total = count( $sources );
+	$valid_sources = 0;
+	$support_weight = 0;
+	$reject_weight = 0;
+	$inconclusive = 0;
+	$supporting = 0;
+	$rejecting = 0;
+	$validity_sum = 0;
+	$directness_sum = 0;
+	$recency_hits = 0;
+
+	foreach ( $sources as $src ) {
+		$validity_sum += $src['validity_score'];
+		if ( $src['validity_score'] >= 60 ) { $valid_sources++; }
+
+		$w = $src['validity_score'] / 100;
+		switch ( $src['stance'] ) {
+			case 'supports':
+				$support_weight += $w;
+				$supporting++;
+				$directness_sum += 1;
+				break;
+			case 'partially_supports':
+				$support_weight += $w * 0.5;
+				$supporting++;
+				$directness_sum += 0.5;
+				break;
+			case 'rejects':
+				$reject_weight += $w;
+				$rejecting++;
+				$directness_sum += 1;
+				break;
+			case 'partially_rejects':
+				$reject_weight += $w * 0.5;
+				$rejecting++;
+				$directness_sum += 0.5;
+				break;
+			case 'inconclusive':
+				$inconclusive++;
+				break;
+			default: // not_relevant
+				break;
+		}
+		if ( ! empty( $src['date'] ) ) {
+			$year = (int) date( 'Y', strtotime( $src['date'] ) );
+			if ( $year && $year >= (int) date( 'Y' ) - 3 ) { $recency_hits++; }
+		} else {
+			$recency_hits += 0.5; // undated sources treated as neutral-recency
+		}
+	}
+
+	$avg_validity = $total ? ( $validity_sum / $total ) : 0;
+	$decisive_total = $support_weight + $reject_weight;
+	$evidence_agreement = $decisive_total > 0 ? ( $support_weight / $decisive_total ) * 100 : 50; // neutral if nothing decisive
+	$source_quality = $avg_validity;
+	$source_coverage = min( 100, ( $total / 8 ) * 100 ); // 8+ sources = full coverage credit
+	$directness = $total ? min( 100, ( $directness_sum / $total ) * 100 ) : 0;
+	$recency = $total ? min( 100, ( $recency_hits / $total ) * 100 ) : 50;
+
+	// Table 7 weighting
+	$final = ( $evidence_agreement * 0.40 )
+		+ ( $source_quality * 0.25 )
+		+ ( $source_coverage * 0.15 )
+		+ ( $directness * 0.10 )
+		+ ( $recency * 0.10 );
+
+	if ( 0 === $total ) {
+		$final = 0; // Section 18/29: no evidence found -> cannot be scored as supported
+	}
+
+	// Section 25: high-risk/critical claims need more, stronger sources before a high score.
+	if ( in_array( $risk, array( 'High', 'Critical' ), true ) ) {
+		$min_valid = ( 'Critical' === $risk ) ? 5 : 3;
+		if ( $valid_sources < $min_valid && $final > 60 ) {
+			$final = 60; // capped pending stronger evidence
+		}
+	}
+
+	$final = max( 0, min( 100, round( $final ) ) );
+
+	$explanation = sprintf(
+		'%d source(s) reviewed (%d met the 60+ validity threshold). %d supporting, %d rejecting, %d inconclusive. Average source validity: %d. Evidence agreement: %d%%.',
+		$total, $valid_sources, $supporting, $rejecting, $inconclusive, round( $avg_validity ), round( $evidence_agreement )
+	);
+	if ( 0 === $total ) {
+		$explanation = 'No sources were found or internet search is not yet configured (see Settings). This claim cannot be scored as supported until evidence is reviewed.';
+	}
+
+	return array(
+		'final_score'        => $final,
+		'valid_sources'      => $valid_sources,
+		'supporting'         => $supporting,
+		'rejecting'          => $rejecting,
+		'inconclusive'       => $inconclusive,
+		'avg_validity'       => round( $avg_validity, 1 ),
+		'weighted_support'   => round( $support_weight * 100, 1 ),
+		'weighted_rejection' => round( $reject_weight * 100, 1 ),
+		'explanation'        => $explanation,
+	);
+}
+
+/* =========================================================================
+ * ANTHROPIC API HELPER
+ * ========================================================================= */
+function iva_anthropic_call( $prompt, $api_key, $model, $max_tokens = 1000 ) {
+	$resp = wp_remote_post( 'https://api.anthropic.com/v1/messages', array(
+		'timeout' => 30,
+		'headers' => array(
+			'x-api-key'         => $api_key,
+			'anthropic-version' => '2023-06-01',
+			'content-type'      => 'application/json',
+		),
+		'body' => wp_json_encode( array(
+			'model'      => $model,
+			'max_tokens' => $max_tokens,
+			'messages'   => array( array( 'role' => 'user', 'content' => $prompt ) ),
+		) ),
+	) );
+
+	if ( is_wp_error( $resp ) ) { return $resp; }
+	$code = wp_remote_retrieve_response_code( $resp );
+	$body = json_decode( wp_remote_retrieve_body( $resp ), true );
+	if ( $code >= 400 ) {
+		$msg = isset( $body['error']['message'] ) ? $body['error']['message'] : 'Anthropic API error ' . $code;
+		return new WP_Error( 'anthropic_error', $msg );
+	}
+	$text = '';
+	if ( ! empty( $body['content'] ) && is_array( $body['content'] ) ) {
+		foreach ( $body['content'] as $block ) {
+			if ( isset( $block['type'] ) && 'text' === $block['type'] ) {
+				$text .= $block['text'];
+			}
+		}
+	}
+	return $text;
+}
+
+function iva_extract_json_array( $text ) {
+	$text = trim( $text );
+	$text = preg_replace( '/^```(json)?/i', '', $text );
+	$text = preg_replace( '/```$/', '', $text );
+	$decoded = json_decode( trim( $text ), true );
+	if ( is_array( $decoded ) ) { return $decoded; }
+	if ( preg_match( '/\[.*\]/s', $text, $m ) ) {
+		$decoded = json_decode( $m[0], true );
+		if ( is_array( $decoded ) ) { return $decoded; }
+	}
+	return array();
+}
+
+/* =========================================================================
+ * EXPORT (FR-14: PDF, Word, CSV, or JSON — CSV & JSON implemented natively;
+ * PDF/Word export can be produced by pasting the on-screen scorecard into a
+ * document, or by extending iva_export handlers below.)
+ * ========================================================================= */
+add_action( 'wp_ajax_iva_export', 'iva_ajax_export' );
+add_action( 'wp_ajax_nopriv_iva_export', 'iva_ajax_export' );
+function iva_ajax_export() {
+	$submission_id = (int) $_GET['submission_id'];
+	$format = isset( $_GET['format'] ) ? sanitize_text_field( $_GET['format'] ) : 'csv';
+	if ( ! $submission_id ) { wp_die( 'Missing submission id' ); }
+
+	global $wpdb;
+	$t_sub = $wpdb->prefix . 'iva_submissions';
+	$t_claim = $wpdb->prefix . 'iva_claims';
+	$t_source = $wpdb->prefix . 'iva_sources_used';
+
+	$s = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $t_sub WHERE id=%d", $submission_id ) );
+	if ( ! $s ) { wp_die( 'Submission not found' ); }
+	$claims = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM $t_claim WHERE submission_id=%d", $submission_id ), ARRAY_A );
+	foreach ( $claims as &$c ) {
+		$c['sources'] = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM $t_source WHERE claim_id=%d", $c['id'] ), ARRAY_A );
+	}
+	unset( $c );
+
+	if ( 'json' === $format ) {
+		header( 'Content-Type: application/json' );
+		header( 'Content-Disposition: attachment; filename="veracity-report-' . $submission_id . '.json"' );
+		echo wp_json_encode( array( 'submission' => $s, 'claims' => $claims ), JSON_PRETTY_PRINT );
+		exit;
+	}
+
+	header( 'Content-Type: text/csv' );
+	header( 'Content-Disposition: attachment; filename="veracity-report-' . $submission_id . '.csv"' );
+	$out = fopen( 'php://output', 'w' );
+	fputcsv( $out, array( 'Claim ID', 'Original Claim', 'Normalized Claim', 'Claim Type', 'Risk', 'Sources Checked', 'Valid Sources', 'Supporting', 'Rejecting', 'Inconclusive', 'Avg Validity', 'Final Score', 'Rating', 'Confidence', 'Explanation' ) );
+	foreach ( $claims as $c ) {
+		if ( ! $c['checkable'] ) { continue; }
+		fputcsv( $out, array( $c['claim_code'], $c['original_claim'], $c['normalized_claim'], $c['claim_type'], $c['risk_level'], $c['sources_checked'], $c['valid_sources'], $c['supporting_sources'], $c['rejecting_sources'], $c['inconclusive_sources'], $c['avg_source_validity'], $c['final_score'], $c['rating'], $c['confidence'], $c['explanation'] ) );
+	}
+	fclose( $out );
+	exit;
+}
+
+/* =========================================================================
+ * PLUGIN ROW META / ADMIN NOTICES
+ * ========================================================================= */
+add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), function ( $links ) {
+	$links[] = '<a href="' . esc_url( admin_url( 'admin.php?page=iva-dashboard' ) ) . '">Dashboard</a>';
+	$links[] = '<a href="' . esc_url( admin_url( 'admin.php?page=iva-settings' ) ) . '">Settings</a>';
+	return $links;
+} );
